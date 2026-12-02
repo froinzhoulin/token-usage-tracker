@@ -36,8 +36,8 @@ export default function Chart({ option, height = 300, transparent = true, onEven
     if (!chart) return
     chart.setOption(option, { notMerge: true })
     // 事件重建
+    chart.off('click')
     if (onEvents?.click) {
-      chart.off('click')
       chart.on('click', (params) => onEvents.click?.(params))
     }
   }, [option, onEvents])

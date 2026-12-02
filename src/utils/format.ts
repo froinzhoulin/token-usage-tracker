@@ -73,3 +73,35 @@ export function fmtClock(d: Date): string {
   const pad = (x: number) => String(x).padStart(2, '0')
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
 }
+
+/** 采集来源(软件) → 展示名 */
+export const SOURCE_LABELS: Record<string, string> = {
+  dsh: 'DSH',
+  claude_code: 'Claude Code',
+  codex: 'Codex',
+  workbuddy: 'WorkBuddy',
+  hermes: 'Hermes Agent',
+  mimo: 'MiMo Code',
+  zcode: 'ZCode',
+  doubao: '豆包',
+  proxy: '本地代理',
+  collector: 'HTTP 上报',
+  manual: '手动录入',
+}
+
+export const sourceLabel = (s: string): string => SOURCE_LABELS[s] ?? s
+
+/** 实时流里的短标签(表格列窄) */
+export const SOURCE_SHORT: Record<string, string> = {
+  dsh: 'DSH',
+  claude_code: 'Claude',
+  codex: 'Codex',
+  workbuddy: 'WorkBuddy',
+  hermes: 'Hermes',
+  mimo: 'MiMo',
+  zcode: 'ZCode',
+  doubao: '豆包',
+  collector: '检测',
+}
+
+export const sourceShort = (s: string): string => SOURCE_SHORT[s] ?? s

@@ -734,3 +734,332 @@ tr.fresh td:first-child::before {
   min-width: 320px;
   flex: 1;
 }
+
+/* ---- 多元分析统计扩展样式 ---- */
+.panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.panel-head h3 {
+  margin: 0;
+}
+.panel-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.seg.seg-sm .seg-btn {
+  padding: 3px 10px;
+  font-size: 12px;
+}
+.dash-analytics-grid {
+  display: grid;
+  grid-template-columns: 1fr 1.15fr;
+  gap: 14px;
+  align-items: stretch;
+}
+@media (max-width: 1000px) {
+  .dash-analytics-grid {
+    grid-template-columns: 1fr;
+  }
+}
+.kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+  margin-top: 8px;
+}
+@media (max-width: 720px) {
+  .kpi-strip {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+.kpi-pill {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.kpi-pill-label {
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+.kpi-pill-val {
+  font-size: 15px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.kpi-pill-sub {
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+.rank-head-meta {
+  font-size: 12px;
+  color: var(--fg-muted);
+  margin-left: 6px;
+  font-weight: 400;
+}
+.peak-badge {
+  font-size: 12px;
+  color: var(--accent);
+  background: var(--accent-weak);
+  border-radius: 999px;
+  padding: 2px 10px;
+  font-weight: 600;
+}
+
+/* ---- 日历点状图 & 7×24 时段热力图(统一靛蓝/紫罗兰色阶) ---- */
+:root {
+  --hm-0: #eef0f4;
+  --hm-1: #cac8f6;
+  --hm-2: #9c97ee;
+  --hm-3: #6c66e6;
+  --hm-4: #4338ca;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --hm-0: #262a34;
+    --hm-1: #312e66;
+    --hm-2: #433d99;
+    --hm-3: #5b54cc;
+    --hm-4: #7c75ff;
+  }
+}
+
+.heatmap-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.heatmap-title-wrap {
+  display: flex;
+  align-items: baseline;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.heatmap-summary {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+.heatmap-summary strong {
+  color: var(--fg);
+  font-variant-numeric: tabular-nums;
+}
+.heatmap-select {
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+/* 12个月分块日历点阵 */
+.cal-months-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 12px;
+}
+.cal-months-grid.cols-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.cal-months-grid.cols-1 {
+  grid-template-columns: minmax(260px, 360px);
+}
+.cal-months-grid.cols-1 .cal-dot:not(.legend-dot),
+.cal-months-grid.cols-3 .cal-dot:not(.legend-dot) {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+}
+@media (max-width: 1120px) {
+  .cal-months-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+@media (max-width: 760px) {
+  .cal-months-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.cal-month-card {
+  background: color-mix(in srgb, var(--bg) 60%, var(--bg-panel));
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px 10px;
+}
+.cal-month-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+.cal-month-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.cal-month-count {
+  font-size: 11px;
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+.cal-weekdays {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 3px;
+  margin-bottom: 4px;
+  text-align: center;
+  font-size: 10px;
+  color: var(--fg-muted);
+}
+.cal-days-grid {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 4px;
+  justify-items: center;
+}
+.cal-dot {
+  appearance: none;
+  border: none;
+  padding: 0;
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: transform 0.12s ease, box-shadow 0.12s ease;
+}
+.cal-dot:hover:not(.blank):not(.legend-dot) {
+  transform: scale(1.22);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--hm-4) 40%, transparent);
+}
+.cal-dot.blank {
+  background: transparent;
+  cursor: default;
+  pointer-events: none;
+}
+.cal-dot.future {
+  opacity: 0.32;
+}
+.cal-dot.today {
+  box-shadow: inset 0 0 0 1.5px var(--fg);
+}
+.cal-dot.selected {
+  box-shadow: 0 0 0 2px var(--hm-4);
+}
+.cal-dot.legend-dot {
+  width: 12px;
+  height: 12px;
+  border-radius: 3px;
+  cursor: default;
+}
+
+.cal-dot.lv-0,
+.hm-cell.lv-0 {
+  background: var(--hm-0);
+}
+.cal-dot.lv-1,
+.hm-cell.lv-1 {
+  background: var(--hm-1);
+}
+.cal-dot.lv-2,
+.hm-cell.lv-2 {
+  background: var(--hm-2);
+}
+.cal-dot.lv-3,
+.hm-cell.lv-3 {
+  background: var(--hm-3);
+}
+.cal-dot.lv-4,
+.hm-cell.lv-4 {
+  background: var(--hm-4);
+}
+
+/* 底部详情条 + 图例 */
+.cal-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  padding-top: 2px;
+}
+.cal-detail {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-variant-numeric: tabular-nums;
+}
+.cal-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--fg-muted);
+  font-size: 12px;
+}
+
+/* 7×24 按时段热力图 */
+.tz-label {
+  font-size: 12px;
+}
+.wh-wrap {
+  overflow-x: auto;
+}
+.wh-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 560px;
+}
+.wh-row,
+.wh-axis-row {
+  display: grid;
+  grid-template-columns: 38px 1fr;
+  align-items: center;
+  gap: 8px;
+}
+.wh-day-label {
+  font-size: 12px;
+  color: var(--fg-muted);
+  text-align: right;
+  user-select: none;
+}
+.wh-cells,
+.wh-axis-ticks {
+  display: grid;
+  grid-template-columns: repeat(24, minmax(0, 1fr));
+  gap: 4px;
+}
+.hm-cell {
+  display: block;
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  max-height: 22px;
+  border-radius: 4px;
+  transition: transform 0.12s ease, box-shadow 0.12s ease;
+}
+.wh-cells .hm-cell:hover {
+  transform: scale(1.16);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--hm-4) 40%, transparent);
+}
+.hm-cell.legend-cell {
+  width: 13px;
+  height: 13px;
+  aspect-ratio: auto;
+  border-radius: 3px;
+}
+.wh-tick {
+  font-size: 11px;
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+}

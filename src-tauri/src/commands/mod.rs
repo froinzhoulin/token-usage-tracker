@@ -1,12 +1,15 @@
 pub mod claude_code;
 pub mod codex;
 pub mod collector_status;
+pub mod doubao;
 pub mod export;
 pub mod health;
 pub mod hermes;
 pub mod import_;
+pub mod mimo;
 pub mod price;
 pub mod records;
 pub mod settings;
 pub mod stats;
 pub mod workbuddy;
+pub mod zcode;

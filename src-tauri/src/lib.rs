@@ -4,10 +4,14 @@ pub mod collector;
 pub mod commands;
 pub mod db;
 pub mod domain;
+pub mod doubao_watcher;
 pub mod dsh_watcher;
 pub mod hermes_watcher;
+pub mod mimo_watcher;
 pub mod proxy;
+pub mod watcher_support;
 pub mod workbuddy_watcher;
+pub mod zcode_watcher;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -238,6 +242,51 @@ pub fn run() {
                 app.manage(HermesWatcherState { stop, start_error });
             }
 
+            // 启动 MiMo Code 本机用量自动检测(读取 mimocode.db 的 assistant 消息 tokens)。
+            {
+                let stop = Arc::new(AtomicBool::new(false));
+                let conn = db.shared();
+                let start_error = match mimo_watcher::start_watcher(
+                    conn,
+                    mimo_watcher::DEFAULT_POLL_MS,
+                    Arc::clone(&stop),
+                ) {
+                    Ok(()) => None,
+                    Err(e) => Some(e),
+                };
+                app.manage(MimoWatcherState { stop, start_error });
+            }
+
+            // 启动 ZCode 本机用量自动检测(读取 db.sqlite 的 model_usage)。
+            {
+                let stop = Arc::new(AtomicBool::new(false));
+                let conn = db.shared();
+                let start_error = match zcode_watcher::start_watcher(
+                    conn,
+                    zcode_watcher::DEFAULT_POLL_MS,
+                    Arc::clone(&stop),
+                ) {
+                    Ok(()) => None,
+                    Err(e) => Some(e),
+                };
+                app.manage(ZcodeWatcherState { stop, start_error });
+            }
+
+            // 启动豆包本机检测(支持明文 JSONL 自动检测 + 桌面端状态探测 + 火山方舟透明代理专用通道)。
+            {
+                let stop = Arc::new(AtomicBool::new(false));
+                let conn = db.shared();
+                let start_error = match doubao_watcher::start_watcher(
+                    conn,
+                    doubao_watcher::DEFAULT_POLL_MS,
+                    Arc::clone(&stop),
+                ) {
+                    Ok(()) => None,
+                    Err(e) => Some(e),
+                };
+                app.manage(DoubaoWatcherState { stop, start_error });
+            }
+
             app.manage(db);
 
             Ok(())
@@ -270,6 +319,9 @@ pub fn run() {
             commands::codex::codex_status,
             commands::workbuddy::workbuddy_status,
             commands::hermes::hermes_status,
+            commands::mimo::mimo_status,
+            commands::zcode::zcode_status,
+            commands::doubao::doubao_status,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -348,6 +400,45 @@ pub struct HermesWatcherState {
 }
 
 impl Drop for HermesWatcherState {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// MiMo Code watcher 运行状态(managed state)
+pub struct MimoWatcherState {
+    pub stop: Arc<AtomicBool>,
+    /// 线程启动失败原因(None = 线程在跑)
+    pub start_error: Option<String>,
+}
+
+impl Drop for MimoWatcherState {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// ZCode watcher 运行状态(managed state)
+pub struct ZcodeWatcherState {
+    pub stop: Arc<AtomicBool>,
+    /// 线程启动失败原因(None = 线程在跑)
+    pub start_error: Option<String>,
+}
+
+impl Drop for ZcodeWatcherState {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// 豆包 watcher 运行状态(managed state)
+pub struct DoubaoWatcherState {
+    pub stop: Arc<AtomicBool>,
+    /// 线程启动失败原因(None = 线程在跑)
+    pub start_error: Option<String>,
+}
+
+impl Drop for DoubaoWatcherState {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
     }

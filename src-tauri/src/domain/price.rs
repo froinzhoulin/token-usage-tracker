@@ -121,6 +121,113 @@ pub const BUILTIN: &[BuiltinPrice] = &[
         output_per_mtok: 15.0,
         cached_input_per_mtok: None,
     },
+    // ---------------- 智谱 GLM(ZCode 常用) ----------------
+    BuiltinPrice {
+        provider_code: "zhipu",
+        provider_name: "智谱 GLM",
+        model_name: "glm-5.3",
+        input_per_mtok: 1.4,
+        output_per_mtok: 4.4,
+        cached_input_per_mtok: Some(0.26),
+    },
+    BuiltinPrice {
+        provider_code: "zhipu",
+        provider_name: "智谱 GLM",
+        model_name: "glm-5.3-flash",
+        input_per_mtok: 0.15,
+        output_per_mtok: 0.5,
+        cached_input_per_mtok: Some(0.03),
+    },
+    BuiltinPrice {
+        provider_code: "zhipu",
+        provider_name: "智谱 GLM",
+        model_name: "glm-5.3-flashx",
+        input_per_mtok: 0.37,
+        output_per_mtok: 1.25,
+        cached_input_per_mtok: Some(0.075),
+    },
+    // ---------------- 小米 MiMo(MiMo Code 常用) ----------------
+    BuiltinPrice {
+        provider_code: "mimo",
+        provider_name: "Xiaomi MiMo",
+        model_name: "mimo-v2.6-pro",
+        input_per_mtok: 0.435,
+        output_per_mtok: 0.87,
+        cached_input_per_mtok: Some(0.0036),
+    },
+    BuiltinPrice {
+        provider_code: "mimo",
+        provider_name: "Xiaomi MiMo",
+        model_name: "mimo-v2.6-flash",
+        input_per_mtok: 0.14,
+        output_per_mtok: 0.28,
+        cached_input_per_mtok: Some(0.0028),
+    },
+    // ---------------- 豆包(火山方舟 Volcengine Ark) ----------------
+    BuiltinPrice {
+        provider_code: "doubao",
+        provider_name: "豆包(火山方舟)",
+        model_name: "doubao-seed-2-0-pro",
+        input_per_mtok: 0.45,
+        output_per_mtok: 2.25,
+        cached_input_per_mtok: Some(0.09),
+    },
+    BuiltinPrice {
+        provider_code: "doubao",
+        provider_name: "豆包(火山方舟)",
+        model_name: "doubao-seed-2-0-lite",
+        input_per_mtok: 0.11,
+        output_per_mtok: 0.56,
+        cached_input_per_mtok: Some(0.022),
+    },
+    BuiltinPrice {
+        provider_code: "doubao",
+        provider_name: "豆包(火山方舟)",
+        model_name: "doubao-seed-1-6",
+        input_per_mtok: 0.11,
+        output_per_mtok: 1.12,
+        cached_input_per_mtok: Some(0.022),
+    },
+    BuiltinPrice {
+        provider_code: "doubao",
+        provider_name: "豆包(火山方舟)",
+        model_name: "doubao-seed-1-6-thinking",
+        input_per_mtok: 0.11,
+        output_per_mtok: 1.12,
+        cached_input_per_mtok: Some(0.022),
+    },
+    BuiltinPrice {
+        provider_code: "doubao",
+        provider_name: "豆包(火山方舟)",
+        model_name: "doubao-seed-1-6-flash",
+        input_per_mtok: 0.021,
+        output_per_mtok: 0.21,
+        cached_input_per_mtok: Some(0.004),
+    },
+    BuiltinPrice {
+        provider_code: "doubao",
+        provider_name: "豆包(火山方舟)",
+        model_name: "doubao-seed-code",
+        input_per_mtok: 0.17,
+        output_per_mtok: 1.12,
+        cached_input_per_mtok: Some(0.034),
+    },
+    BuiltinPrice {
+        provider_code: "doubao",
+        provider_name: "豆包(火山方舟)",
+        model_name: "doubao-1-5-pro-32k",
+        input_per_mtok: 0.11,
+        output_per_mtok: 0.28,
+        cached_input_per_mtok: Some(0.022),
+    },
+    BuiltinPrice {
+        provider_code: "doubao",
+        provider_name: "豆包(火山方舟)",
+        model_name: "doubao-1-5-lite-32k",
+        input_per_mtok: 0.042,
+        output_per_mtok: 0.084,
+        cached_input_per_mtok: Some(0.008),
+    },
 ];
 
 /// 幂等写入内置价格。仅当某 provider 不存在时插入该 provider 的全部模型,
@@ -181,6 +288,16 @@ pub const MODEL_ALIASES: &[(&str, &str)] = &[
     ("deepseek-chat", "deepseek-v4-flash"),
     ("deepseek-reasoner", "deepseek-v4-pro"),
     ("deepseek-v3", "deepseek-v4-flash"),
+    // 豆包 / 火山方舟常见简写/点号写法
+    ("doubao-seed-2.0-pro", "doubao-seed-2-0-pro"),
+    ("doubao-seed-2.0-lite", "doubao-seed-2-0-lite"),
+    ("doubao-seed-1.6", "doubao-seed-1-6"),
+    ("doubao-seed-1.6-thinking", "doubao-seed-1-6-thinking"),
+    ("doubao-seed-1.6-flash", "doubao-seed-1-6-flash"),
+    ("doubao-pro-32k", "doubao-1-5-pro-32k"),
+    ("doubao-lite-32k", "doubao-1-5-lite-32k"),
+    ("doubao-1.5-pro-32k", "doubao-1-5-pro-32k"),
+    ("doubao-1.5-lite-32k", "doubao-1-5-lite-32k"),
 ];
 
 /// 按模型名查生效价, 找不到时尝试别名映射再查一次。
@@ -204,7 +321,7 @@ pub fn price_for_model(conn: &Connection, model_name: &str) -> Result<Option<Pri
          FROM price p
          JOIN model m ON m.id = p.model_id
          JOIN provider pr ON pr.id = m.provider_id
-         WHERE m.name = ?1 AND p.currency = 'USD'
+         WHERE m.name = ?1 COLLATE NOCASE AND p.currency = 'USD'
          ORDER BY CASE p.source WHEN 'custom' THEN 0 ELSE 1 END
          LIMIT 1",
     )?;
@@ -338,4 +455,35 @@ pub fn upsert_custom(
         ],
     )?;
     Ok(model_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_lookup_is_case_insensitive() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::db::migrate(&conn).unwrap();
+
+        let p = price_for_model(&conn, "GLM-5.3-Flash")
+            .unwrap()
+            .expect("应命中 glm-5.3-flash 内置价");
+        assert_eq!(p.provider_code, "zhipu");
+        assert_eq!(p.model_name, "glm-5.3-flash");
+        assert_eq!(p.input_per_mtok, 0.15);
+        assert_eq!(p.output_per_mtok, 0.5);
+    }
+
+    #[test]
+    fn builtin_library_contains_mimo_models() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::db::migrate(&conn).unwrap();
+
+        let p = price_for_model_any(&conn, "mimo-v2.6-pro")
+            .unwrap()
+            .expect("应命中 MiMo 内置价");
+        assert_eq!(p.provider_code, "mimo");
+        assert_eq!(p.input_per_mtok, 0.435);
+    }
 }

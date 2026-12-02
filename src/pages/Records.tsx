@@ -9,7 +9,7 @@ import {
   type SettingsView,
   type UsageRecord,
 } from '../api/client'
-import { displayCost, fmtDate, fmtTokens } from '../utils/format'
+import { displayCost, fmtDate, fmtTokens, SOURCE_LABELS, sourceLabel } from '../utils/format'
 
 const PAGE_SIZE = 25
 
@@ -45,6 +45,7 @@ export default function Records() {
   const [loading, setLoading] = useState(true)
   const [editingId, setEditingId] = useState<number | null>(null)
   const [draft, setDraft] = useState<EditDraft>({})
+  const [costEdited, setCostEdited] = useState(false)
 
   const cc = useMemo(
     () => ({ display: (settings.display_currency as 'CNY' | 'USD') || 'CNY', usdCnyRate: settings.usd_cny_rate }),
@@ -97,6 +98,7 @@ export default function Records() {
 
   function startEdit(r: UsageRecord) {
     setEditingId(r.id)
+    setCostEdited(false)
     setDraft({
       recorded_at: r.recorded_at,
       provider_code: r.provider_code,
@@ -114,6 +116,8 @@ export default function Records() {
 
   async function saveEdit() {
     if (editingId === null) return
+    const manualCost =
+      costEdited && draft.cost_usd !== null && draft.cost_usd !== undefined && !Number.isNaN(draft.cost_usd)
     try {
       await updateRecord(editingId, {
         recorded_at: draft.recorded_at || undefined,
@@ -126,9 +130,11 @@ export default function Records() {
         prompt_tokens: draft.prompt_tokens ?? null,
         completion_tokens: draft.completion_tokens ?? null,
         cached_tokens: draft.cached_tokens ?? null,
-        recompute_cost: true,
+        cost_usd: manualCost ? draft.cost_usd : null,
+        recompute_cost: !manualCost,
       })
       setEditingId(null)
+      setCostEdited(false)
       load(filter, page)
     } catch (e) {
       setError(String(e))
@@ -166,6 +172,18 @@ export default function Records() {
           onChange={(e) => setFilter({ ...filter, to: e.target.value })}
           title="结束日期"
         />
+        <select
+          value={filter.source ?? ''}
+          onChange={(e) => setFilter({ ...filter, source: e.target.value || undefined })}
+          title="采集来源"
+        >
+          <option value="">全部来源</option>
+          {Object.entries(SOURCE_LABELS).map(([k, label]) => (
+            <option key={k} value={k}>
+              {label}
+            </option>
+          ))}
+        </select>
         <input
           placeholder="厂商(如 deepseek)"
           value={filter.provider_code ?? ''}
@@ -223,7 +241,7 @@ export default function Records() {
                     <td>
                       <input
                         type="datetime-local"
-                        value={toLocalInput(r.recorded_at)}
+                        value={toLocalInput(draft.recorded_at ?? r.recorded_at)}
                         onChange={(e) => setDraft({ ...draft, recorded_at: toIso(e.target.value) })}
                       />
                     </td>
@@ -277,12 +295,13 @@ export default function Records() {
                         type="number"
                         step="0.0001"
                         defaultValue={r.cost_usd ?? ''}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          setCostEdited(true)
                           setDraft({ ...draft, cost_usd: e.target.value ? Number(e.target.value) : null })
-                        }
+                        }}
                       />
                     </td>
-                    <td>{r.source}</td>
+                    <td>{sourceLabel(r.source)}</td>
                     <td>
                       <input
                         placeholder="项目/标签,分隔"
@@ -326,7 +345,7 @@ export default function Records() {
                     <td className="num">{fmtTokens(r.total_tokens)}</td>
                     <td className="num">{displayCost(r.cost_usd, cc)}</td>
                     <td>
-                      {r.source}
+                      {sourceLabel(r.source)}
                       {r.cost_source === 'computed' && <span className="tag">估算</span>}
                     </td>
                     <td>

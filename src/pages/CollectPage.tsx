@@ -1,4 +1,4 @@
-// 接入页(v0.4): 主推"本地透明代理"自动检测 ——
+// 接入页(v0.5): 主推"本地透明代理"自动检测 ——
 // 把程序/客户端的 API 地址指向本机即可, 工具自动转发+自动记用量。
 
 import { useEffect, useState } from 'react'
@@ -81,6 +81,40 @@ export default function CollectPage() {
         <p className="muted" style={{ marginTop: 8 }}>
           每次 DSH 调用（如 deepseek-v4-flash）都会自动记一条：模型名、输入/输出/缓存 token、
           会话、估算费用。若本机还运行着其它国产模型客户端，可改用下方「透明代理」方式接入。
+        </p>
+        <p className="muted">
+          此外，<strong>MiMo Code</strong>（默认 <code>~/.local/share/mimocode/mimocode.db</code>）和
+          <strong>ZCode</strong>（默认 <code>~/.zcode/cli/db/db.sqlite</code>）也已接入零配置自动检测，
+          运行状态见看板「自动检测通道」。
+        </p>
+      </div>
+
+      <div className="panel highlight-panel">
+        <h3>🫘 豆包（火山方舟 Ark）专用透明代理</h3>
+        <p>
+          无需修改全局默认上游，直接把调用豆包 / 火山方舟的 <code>base_url</code> 指向下方地址，
+          API Key 与模型名（如 <code>doubao-seed-2-0-pro</code>、<code>doubao-seed-1-6</code> 或推理接入点{' '}
+          <code>ep-xxxx</code>）保持不变。工具会自动转发到火山方舟、识别缓存命中与 Token，
+          并归类到看板的「<strong>豆包</strong>」来源：
+        </p>
+        <div className="endpoint-box">
+          <code>{proxyUrl}/doubao</code>
+        </div>
+        <pre className="code-block">{`from openai import OpenAI
+
+client = OpenAI(
+    api_key="你的火山方舟 ARK_API_KEY",  # 仅透传, 不保存
+    base_url="${proxyUrl}/doubao",       # ← 自动转发至火山方舟
+)
+
+resp = client.chat.completions.create(
+    model="doubao-seed-1-6",             # 或你的 ep-xxxx 接入点
+    messages=[{"role": "user", "content": "你好"}],
+)
+print(resp.choices[0].message.content)`}</pre>
+        <p className="muted" style={{ marginTop: 8 }}>
+          注：豆包普通桌面客户端（<code>%LOCALAPPDATA%\Doubao</code>）的本地会话库已加密且不含按次计费 Token，
+          无法直读；若存在本地明文 JSONL 用量日志（如 <code>~/Doubao/sessions/*.jsonl</code>）也会被自动增量采集。
         </p>
       </div>
 

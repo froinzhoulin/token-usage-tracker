@@ -183,10 +183,28 @@ export default function SettingsPage() {
             保存设置
           </button>
         </div>
+        <div className="row" style={{ marginTop: 8 }}>
+          <span className="muted" style={{ fontSize: 12 }}>快捷预设：</span>
+          {[
+            { label: 'DeepSeek', url: 'https://api.deepseek.com' },
+            { label: '豆包 (火山方舟)', url: 'https://ark.cn-beijing.volces.com/api/v3' },
+            { label: 'Kimi (月之暗面)', url: 'https://api.moonshot.cn/v1' },
+            { label: '智谱 GLM', url: 'https://open.bigmodel.cn/api/paas/v4' },
+          ].map((preset) => (
+            <button
+              key={preset.label}
+              type="button"
+              className="btn small"
+              onClick={() => setSettingsState({ ...settings, collector_upstream: preset.url })}
+            >
+              {preset.label}
+            </button>
+          ))}
+        </div>
         <p className="muted" style={{ marginTop: 6 }}>
-          代理会把「上报」页所示地址收到的 /chat/completions 请求转发到这里。支持任何
-          OpenAI 兼容服务（DeepSeek 默认；换 Kimi/智谱/通义等把地址填成对应官方 API 即可，
-          模型名用服务商要求的）。改动后重启应用生效。
+          代理会把「上报」页所示地址收到的 /chat/completions 或 /responses 请求转发到这里，保存后立即生效。
+          若只想单独代理豆包而不改默认上游，可直接把客户端 <code>base_url</code> 指向{' '}
+          <code>http://127.0.0.1:8765/doubao</code>。
         </p>
       </div>
 

@@ -29,19 +29,105 @@ fn client() -> &'static reqwest::blocking::Client {
     })
 }
 
+pub const DOUBAO_UPSTREAM: &str = "https://ark.cn-beijing.volces.com/api/v3";
+
 /// 代理目标路径(OpenAI 兼容)。工具自身 API 不代理。
 pub fn is_proxy_path(method: &str, path: &str) -> bool {
     if path == "/api/v1/usage" || path == "/api/v1/ping" || path == "/" {
         return false;
     }
+    let effective = path.strip_prefix("/doubao").unwrap_or(path);
     // OpenAI 兼容端点: POST 以 /chat/completions、/completions、/responses 结尾,
     // 或 GET /models 等以 /v1/ 前缀、/models 结尾的地址
     (method == "POST"
-        && (path.ends_with("/chat/completions")
-            || path.ends_with("/completions")
-            || path.ends_with("/responses")))
-        || path.ends_with("/models")
-        || (path.starts_with("/v1/") && !path.contains("usage") && !path.contains("ping"))
+        && (effective.ends_with("/chat/completions")
+            || effective.ends_with("/completions")
+            || effective.ends_with("/responses")))
+        || effective.ends_with("/models")
+        || (effective.starts_with("/v1/")
+            && !effective.contains("usage")
+            && !effective.contains("ping"))
+}
+
+/// 根据请求路径与全局上游配置解析最终转发目标与采集归因(source, provider_code)。
+///
+/// - 请求路径以 `/doubao/` 开头时走豆包(火山方舟)专用通道, 无需改动全局上游;
+/// - 若上游末尾已含 `/api/v3` 且路径以 `/v1/` 开头, 自动剥离多余的 `/v1` 防止 404。
+fn resolve_target(
+    configured_upstream: &str,
+    path: &str,
+) -> (String, String, &'static str, Option<String>) {
+    let (base, rel_path, explicit_doubao) = if let Some(rest) = path.strip_prefix("/doubao") {
+        let low = configured_upstream.to_ascii_lowercase();
+        let doubao_base = if low.contains("volces.com")
+            || low.contains("volcengine")
+            || low.contains("doubao")
+        {
+            configured_upstream.to_string()
+        } else {
+            DOUBAO_UPSTREAM.to_string()
+        };
+        let rest = if rest.is_empty() { "/" } else { rest };
+        (doubao_base, rest, true)
+    } else {
+        (configured_upstream.to_string(), path, false)
+    };
+
+    let base_trimmed = base.trim_end_matches('/');
+    let rel_trimmed = if base_trimmed.ends_with("/api/v3") && rel_path.starts_with("/v1/") {
+        &rel_path[3..]
+    } else {
+        rel_path
+    };
+    let url = format!("{base_trimmed}{rel_trimmed}");
+    let low_base = base_trimmed.to_ascii_lowercase();
+    let is_doubao = explicit_doubao
+        || low_base.contains("volces.com")
+        || low_base.contains("volcengine")
+        || low_base.contains("doubao");
+    let source = if is_doubao { "doubao" } else { "proxy" };
+    let provider_hint = if is_doubao {
+        Some("doubao".to_string())
+    } else if low_base.contains("deepseek") {
+        Some("deepseek".to_string())
+    } else if low_base.contains("moonshot") || low_base.contains("kimi") {
+        Some("kimi".to_string())
+    } else if low_base.contains("bigmodel") || low_base.contains("zhipu") {
+        Some("zhipu".to_string())
+    } else if low_base.contains("openai") {
+        Some("openai".to_string())
+    } else if low_base.contains("anthropic") {
+        Some("anthropic".to_string())
+    } else if low_base.contains("mimo") {
+        Some("mimo".to_string())
+    } else {
+        None
+    };
+    (url, base_trimmed.to_string(), source, provider_hint)
+}
+
+fn infer_provider(provider_hint: Option<&str>, model: Option<&str>) -> Option<String> {
+    if let Some(p) = provider_hint {
+        return Some(p.to_string());
+    }
+    let m = model?.to_ascii_lowercase();
+    if m.starts_with("doubao") || m.starts_with("ep-") {
+        Some("doubao".to_string())
+    } else if m.starts_with("deepseek") {
+        Some("deepseek".to_string())
+    } else if m.starts_with("gpt-") || m.starts_with("o1") || m.starts_with("o3") {
+        Some("openai".to_string())
+    } else if m.starts_with("claude") {
+        Some("anthropic".to_string())
+    } else if m.starts_with("glm") {
+        Some("zhipu".to_string())
+    } else if m.starts_with("kimi") || m.starts_with("moonshot") {
+        Some("kimi".to_string())
+    } else if m.starts_with("mimo") {
+        Some("mimo".to_string())
+    } else {
+        None
+    }
 }
 
 /// 上游地址(从 kv_settings 读取, 默认 DeepSeek)
@@ -96,7 +182,15 @@ pub struct ParsedUsage {
 }
 
 fn parse_usage_json(v: &Value) -> Option<ParsedUsage> {
-    let usage = v.get("usage")?;
+    // 兼容 OpenAI / DeepSeek Chat Completions 顶层 usage, 以及火山方舟/OpenAI Responses API 嵌套 response.usage
+    let root = if v.get("usage").is_some() {
+        v
+    } else if let Some(resp) = v.get("response") {
+        resp
+    } else {
+        return None;
+    };
+    let usage = root.get("usage")?;
     let prompt = usage
         .get("prompt_tokens")
         .and_then(|x| x.as_i64())
@@ -108,7 +202,7 @@ fn parse_usage_json(v: &Value) -> Option<ParsedUsage> {
     if prompt.is_none() && completion.is_none() {
         return None;
     }
-    // DeepSeek: prompt_cache_hit_tokens; OpenAI: prompt_tokens_details.cached_tokens
+    // DeepSeek: prompt_cache_hit_tokens; OpenAI/火山方舟: prompt_tokens_details.cached_tokens / input_tokens_details.cached_tokens
     let cached = usage
         .get("prompt_cache_hit_tokens")
         .and_then(|x| x.as_i64())
@@ -117,13 +211,19 @@ fn parse_usage_json(v: &Value) -> Option<ParsedUsage> {
                 .get("prompt_tokens_details")
                 .and_then(|d| d.get("cached_tokens"))
                 .and_then(|x| x.as_i64())
+        })
+        .or_else(|| {
+            usage
+                .get("input_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(|x| x.as_i64())
         });
     Some(ParsedUsage {
-        model: v
+        model: root
             .get("model")
             .and_then(|m| m.as_str())
             .map(|s| s.to_string()),
-        request_id: v
+        request_id: root
             .get("id")
             .and_then(|i| i.as_str())
             .map(|s| s.to_string()),
@@ -133,16 +233,28 @@ fn parse_usage_json(v: &Value) -> Option<ParsedUsage> {
     })
 }
 
-/// 将解析出的 usage 入库(source=proxy)。request_id 用于去重。
-fn record_usage(conn: &Connection, u: &ParsedUsage, fallback_model: Option<&str>) {
+/// 将解析出的 usage 入库(source=proxy 或 doubao)。request_id 用于去重。
+fn record_usage(
+    conn: &Connection,
+    u: &ParsedUsage,
+    fallback_model: Option<&str>,
+    source: &str,
+    provider_hint: Option<&str>,
+) {
     let model = u.model.as_deref().or(fallback_model);
     if model.is_none() || (u.prompt_tokens.is_none() && u.completion_tokens.is_none()) {
         return;
     }
+    let provider_code = infer_provider(provider_hint, model);
+    let note = if source == "doubao" {
+        "豆包(火山方舟)透明代理"
+    } else {
+        "auto via local proxy"
+    };
     let rec = NewRecord {
         recorded_at: chrono::Utc::now().to_rfc3339(),
-        source: "proxy".into(),
-        provider_code: Some("deepseek".into()),
+        source: source.into(),
+        provider_code,
         model_name: model.map(|s| s.to_string()),
         session_id: None,
         request_id: u.request_id.clone(),
@@ -153,7 +265,7 @@ fn record_usage(conn: &Connection, u: &ParsedUsage, fallback_model: Option<&str>
         cost_source: None,
         project: None,
         tags: None,
-        note: Some("auto via local proxy".into()),
+        note: Some(note.into()),
     };
     let _ = crate::domain::records::insert(conn, &rec, None);
 }
@@ -185,11 +297,11 @@ pub fn handle_proxy(
     body: &[u8],
 ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
     // 1) 短锁: 读上游地址(不含 key, key 来自客户端透传)
-    let upstream = {
+    let configured_upstream = {
         let g = conn.lock().map_err(|e| e.to_string())?;
         upstream_base(&g)
     };
-    let url = format!("{}{}", upstream.trim_end_matches('/'), path);
+    let (url, upstream, source, provider_hint) = resolve_target(&configured_upstream, path);
     let (fallback_model, stream, patched) = inspect_body(body)?;
 
     // 2) 无锁转发
@@ -218,13 +330,25 @@ pub fn handle_proxy(
             scan_sse_usage(&bytes, |u| {
                 let g = conn.lock().ok();
                 if let Some(g) = g {
-                    record_usage(&g, u, fallback_model.as_deref());
+                    record_usage(
+                        &g,
+                        u,
+                        fallback_model.as_deref(),
+                        source,
+                        provider_hint.as_deref(),
+                    );
                 }
             });
         } else if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
             if let Some(u) = parse_usage_json(&v) {
                 let g = conn.lock().map_err(|e| e.to_string())?;
-                record_usage(&g, &u, fallback_model.as_deref());
+                record_usage(
+                    &g,
+                    &u,
+                    fallback_model.as_deref(),
+                    source,
+                    provider_hint.as_deref(),
+                );
             }
         }
     }
@@ -287,11 +411,11 @@ pub fn handle_proxy_streaming(
 ) -> Result<(u16, Vec<(String, String)>, std::io::PipeReader), String> {
     let (fallback_model, _, patched) = inspect_body(body)?;
 
-    let upstream = {
+    let configured_upstream = {
         let g = conn_arc.lock().map_err(|e| e.to_string())?;
         upstream_base(&g)
     };
-    let url = format!("{}{}", upstream.trim_end_matches('/'), path);
+    let (url, upstream, source, provider_hint) = resolve_target(&configured_upstream, path);
 
     let mut req = client().request(reqwest::Method::POST, &url);
     req = pick_forward_headers(req_headers, req);
@@ -313,6 +437,8 @@ pub fn handle_proxy_streaming(
     // 转发线程: 读上游 → 写 pipe; 收集 data 行, 找到 usage 事件即入库(短锁)
     let fm = fallback_model.clone();
     let conn_t = Arc::clone(&conn_arc);
+    let src_owned = source.to_string();
+    let prov_owned = provider_hint.clone();
     std::thread::Builder::new()
         .name("proxy-forward".into())
         .spawn(move || {
@@ -338,7 +464,13 @@ pub fn handle_proxy_streaming(
                                         if let Ok(v) = serde_json::from_str::<Value>(data) {
                                             if let Some(u) = parse_usage_json(&v) {
                                                 if let Ok(g) = conn_t.lock() {
-                                                    record_usage(&g, &u, fm.as_deref());
+                                                    record_usage(
+                                                        &g,
+                                                        &u,
+                                                        fm.as_deref(),
+                                                        &src_owned,
+                                                        prov_owned.as_deref(),
+                                                    );
                                                     recorded = true;
                                                 }
                                             }

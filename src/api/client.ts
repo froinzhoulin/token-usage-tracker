@@ -19,7 +19,7 @@ export interface HealthInfo {
 export interface RecordFilter {
   from?: string
   to?: string
-  /** 采集来源(软件): dsh | claude_code | codex | workbuddy | hermes | proxy | collector | manual */
+  /** 采集来源(软件): dsh | claude_code | codex | workbuddy | hermes | mimo | zcode | proxy | collector | manual */
   source?: string
   provider_code?: string
   model_name?: string
@@ -198,7 +198,7 @@ async function call<R>(cmd: string, args: unknown, mock: () => R): Promise<R> {
 
 export const getHealth = (): Promise<HealthInfo> =>
   call('health', {}, () => ({
-    app_version: '0.4.0 (browser preview)',
+    app_version: '0.5.0 (browser preview)',
     db_path: null,
     db_ready: false,
     db_version: 0,
@@ -245,6 +245,53 @@ export interface HermesWatcherInfo {
   started: boolean
   error: string | null
 }
+
+export interface MimoWatcherInfo {
+  mimo_home: string
+  db_path: string
+  started: boolean
+  error: string | null
+}
+
+export interface ZcodeWatcherInfo {
+  zcode_home: string
+  db_path: string
+  started: boolean
+  error: string | null
+}
+
+export interface DoubaoWatcherInfo {
+  doubao_home: string
+  desktop_detected: boolean
+  started: boolean
+  mode: string
+  error: string | null
+}
+
+export const doubaoStatus = (): Promise<DoubaoWatcherInfo> =>
+  call('doubao_status', {}, () => ({
+    doubao_home: '',
+    desktop_detected: false,
+    started: false,
+    mode: 'none',
+    error: 'Browser preview: Tauri backend not connected',
+  }))
+
+export const mimoStatus = (): Promise<MimoWatcherInfo> =>
+  call('mimo_status', {}, () => ({
+    mimo_home: '',
+    db_path: '',
+    started: false,
+    error: 'Browser preview: Tauri backend not connected',
+  }))
+
+export const zcodeStatus = (): Promise<ZcodeWatcherInfo> =>
+  call('zcode_status', {}, () => ({
+    zcode_home: '',
+    db_path: '',
+    started: false,
+    error: 'Browser preview: Tauri backend not connected',
+  }))
 
 export const hermesStatus = (): Promise<HermesWatcherInfo> =>
   call('hermes_status', {}, () => ({
@@ -299,6 +346,9 @@ export const deleteRecord = (id: number): Promise<boolean> =>
 
 export const getDashboard = (filter: RecordFilter): Promise<DashboardData> =>
   call('dashboard', { filter }, () => emptyDashboard())
+
+export const getDailyTrend = (filter: RecordFilter): Promise<TrendPoint[]> =>
+  call('usage_trend', { filter }, () => [])
 
 export const getHourlyTrend = (filter: RecordFilter): Promise<HourTrendPoint[]> =>
   call('usage_hourly_trend', { filter }, () => [])

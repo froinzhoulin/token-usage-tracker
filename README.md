@@ -1,7 +1,7 @@
 # Token Usage Tracker
 
 > 本地运行的 LLM Token 用量统计与分析桌面工具。
-> 自动检测 DeepSeek Harness / Claude Code / Codex / WorkBuddy / Hermes Agent 用量 · 本地透明代理采集 · 数据 100% 存本机，不上传任何东西。
+> 自动检测 DeepSeek Harness / Claude Code / Codex / WorkBuddy / Hermes Agent / MiMo Code / ZCode / 豆包（火山方舟）用量 · 本地透明代理采集 · 数据 100% 存本机，不上传任何东西。
 
 ![Tauri 2](https://img.shields.io/badge/Tauri-2.x-24C8D8?logo=tauri&logoColor=white)
 ![React 18](https://img.shields.io/badge/React-18-61DAFB?logo=react&logoColor=black)
@@ -13,24 +13,33 @@ LLM 用量分散在多次会话、多个客户端里，说不清**花了多少�
 
 ## 功能特性
 
-**数据采集（七条通道，可叠加使用）**
+**数据采集（十条通道，可叠加使用）**
 
 - 🔍 **DSH 自动检测**（零配置）：应用启动后自动读取 DeepSeek Harness 的会话用量快照，每 3 秒增量入库，模型/厂商/会话/缓存自动识别，重启不重复计数
 - 🤖 **Claude Code 自动检测**（零配置）：增量读取 `~/.claude/projects/**/*.jsonl` 中 assistant 行的 `usage`，按 `message.id` 去重，每 3 秒轮询，重启不重复计数
 - 🧠 **Codex 自动检测**（零配置）：增量读取 `~/.codex/sessions/**/rollout-*.jsonl` 中的 `token_count` 事件，按累计值增长识别新调用并跳过重复上报，模型/推理 token/缓存自动识别
 - 🛠 **WorkBuddy 自动检测**（零配置）：增量读取 `~/.workbuddy/projects/**/*.jsonl` 中 `providerData.rawUsage`，按 `messageId` 去重，模型/推理 token/缓存自动识别
 - ☤ **Hermes Agent 自动检测**（零配置）：直接读取 Hermes 的 SQLite 库（`%LOCALAPPDATA%\hermes\state.db`，含 `profiles/*`），按会话/模型/厂商的累计计数**取增量**入库，重启不重复计数，应用未运行期间的用量下次扫描补齐
-- 🔁 **本地透明代理**：把任意 OpenAI 兼容客户端的 `base_url` 改成本机地址即可，自动转发 + 自动解析（流式/非流式）响应里的 usage；API Key 只透传、不读取、不落盘
+- 🧠 **MiMo Code 自动检测**（零配置）：读取 `~/.local/share/mimocode/mimocode.db`（桌面版兼容 `%APPDATA%\Xiaomi MiMo\mimocode\mimocode.db`）中 assistant 消息的 `tokens`，按 `message.id` 去重，模型/厂商/推理/缓存自动识别
+- 🧠 **ZCode 自动检测**（零配置）：读取 `~/.zcode/cli/db/db.sqlite` 的 `model_usage` 表，逐次调用入库（含重试），模型/缓存/推理自动识别；旧版本无该表时回退 `turn_usage`
+- 🫘 **豆包 / 火山方舟（Doubao）接入**：提供免改全局上游的专用透明代理地址 `http://127.0.0.1:8765/doubao`（自动转发至 `https://ark.cn-beijing.volces.com/api/v3`，兼容 `/chat/completions` 与 `/responses` 及缓存字段），并自动增量检测本地明文 JSONL 用量日志
+- 🔁 **本地透明代理**：把任意 OpenAI 兼容客户端的 `base_url` 改成本机地址即可，自动转发 + 自动解析（流式/非流式）响应里的 usage，按上游域名与模型名智能归因厂商；API Key 只透传、不读取、不落盘
 - 📮 **HTTP 上报端点**：`POST /api/v1/usage`，供脚本/程序随时上报；另有手动表单录入兜底
 - ✅ 按 `request_id` 去重，同一调用永远不会被统计两次
 
 **统计与成本**
 
-- 📊 看板：来源（软件）标签筛选 · 今日 24 小时柱状图 / 按日 Token+费用双轴趋势 / 模型用量排行 / 按软件拆分 / 最近检测实时流，5 秒自动刷新
-- 🧩 **来源标签筛选**：一键在 DSH / Claude Code / Codex / WorkBuddy / Hermes Agent / 本地代理 / HTTP 上报之间切换，所有面板联动；标签栏始终列出全部软件（当前时间段无数据的软件会弱化显示，不会消失）
-- 💰 内置价格库（DeepSeek / OpenAI / Anthropic / Kimi，USD per 百万 Token），支持自定义单价覆盖与模型别名映射（如 `deepseek-chat` → `deepseek-v4-flash`）
+- 📊 **多元分析看板**（5 秒自动刷新）：
+  - **多视角主趋势图**：支持在「Token + 费用双轴 / 未缓存输入·缓存·输出构成堆叠 / 调用次数」之间一键切换
+  - **Token 结构与效率分析**：Token 构成环形图 + **缓存命中率 / 单次均耗 / 日均消耗 / 输入输出比**四大效率指标
+  - **多维占比分布环形图**：支持 **模型 / 软件 / 厂商 / 项目** × **Token / 费用 / 次数** 自由组合切换，点击软件扇区可直接联动筛选
+  - **使用日历点状图**：按月分块展示每天使用强度（5 档靛蓝/紫罗兰色阶，颜色越深用量越高），支持切换 **近 1 / 3 / 6 / 12 个月** 与具体年份，统计活跃天数、最长/当前连续天数与峰值日期
+  - **按时段 7×24 热力图**：周一～周日 × 0～23 时热力矩阵，展示本地时区与最忙时段，支持切换 Token / 费用 / 次数
+  - **多维用量排行** & **最近检测实时流**
+- 🧩 **来源标签筛选**：一键在 DSH / Claude Code / Codex / WorkBuddy / Hermes Agent / MiMo Code / ZCode / 豆包 / 本地代理 / HTTP 上报之间切换，所有面板联动；标签栏始终列出全部软件（当前时间段无数据的软件会弱化显示，不会消失）
+- 💰 内置价格库（DeepSeek / OpenAI / Anthropic / Kimi / 智谱 GLM / 小米 MiMo / 豆包·火山方舟，USD per 百万 Token），支持自定义单价覆盖与模型别名映射（如 `deepseek-chat` → `deepseek-v4-flash`、`doubao-seed-1.6` → `doubao-seed-1-6`）
 - 🏷 费用优先级：官方账单金额 > 单价自动换算（明细中标注「估算」）；展示币种 CNY / USD 可切换（手动汇率）
-- 📋 明细：分页 / 多条件筛选 / 行内编辑 / 删除；导出 CSV（UTF-8 BOM，Excel 友好）/ JSON；数据库一键备份与恢复
+- 📋 明细：分页 / 多条件筛选（含采集来源下拉筛选）/ 行内编辑（支持手改费用或按单价自动重算）/ 删除；导出 CSV（UTF-8 BOM，Excel 友好）/ JSON；数据库一键备份与恢复
 
 ## 数据接入方式
 
@@ -96,7 +105,65 @@ LLM 用量分散在多次会话、多个客户端里，说不清**花了多少�
 - **费用**：单价库里有该模型价格时按本应用单价估算（与其它通道口径一致）；没有时回退 Hermes 自报的 `actual_cost_usd`（标 official）/ `estimated_cost_usd`（标 computed）
 - 有 `session_model_usage` 行的会话不会再被会话总量兜底重复计入
 
-### 6) 本地透明代理
+### 6) MiMo Code 自动检测（零配置）
+
+本机存在 MiMo Code 的数据目录时自动开始。MiMo Code 沿用 OpenCode 的本地 SQLite 结构：
+
+- Windows：`~/.local/share/mimocode/mimocode.db`（桌面版兼容 `%APPDATA%\Xiaomi MiMo\mimocode\mimocode.db`）
+- macOS：`~/Library/Application Support/mimocode/mimocode.db`
+- Linux：`$XDG_DATA_HOME/mimocode/mimocode.db` 或 `~/.local/share/mimocode/mimocode.db`
+- 可用 `MIMOCODE_DATA` / `MIMOCODE_HOME` / `MIMO_HOME` 覆盖数据目录
+
+要点：
+
+- **只读打开**：只对 MiMo 库执行 SELECT
+- **只收已完成消息**：仅采集带有 `time.completed` 的 assistant 消息，生成中的消息不会按部分 tokens 入库
+- **按 `message.id` 去重**：assistant 消息入库一次；同一消息重复扫描不会重复计数
+- **口径**（与 MiMo/OpenCode 的 `tokens.total` 一致）：
+  `prompt = input + cache.read + cache.write`、`completion = output + reasoning`、`cached = cache.read`
+- **时间戳**：取消息的 `time.completed`，历史补录落到真实时间
+- **费用**：单价库有该模型时按本应用单价估算；没有时使用 MiMo 自报的 `cost`（若有），否则留空，可在设置页添加自定义单价
+- **模型/厂商**：直接取消息里的 `modelID` / `providerID`（如小米 MiMo 或 magpie 路由）
+
+### 7) ZCode 自动检测（零配置）
+
+本机存在 ZCode 的 CLI/桌面端数据时自动开始，默认库文件：
+
+- Windows / macOS / Linux：`~/.zcode/cli/db/db.sqlite`
+- 可用 `ZCODE_HOME` / `ZCODE_DATA` 覆盖数据目录
+
+要点：
+
+- **只读打开**：只对 ZCode 库执行 SELECT
+- **逐次调用入库**：读取 `model_usage` 表，`id` 作为去重键；每次尝试一行，重试也会分别计入
+- **口径**：`prompt = input_tokens`（已包含缓存命中）、`completion = output_tokens + reasoning_tokens`、`cached = cache_read_input_tokens`
+- **时间戳**：取 `completed_at`（毫秒 epoch，回退 `started_at`）
+- **模型/厂商**：`model_id` 原样保留；`provider_id` 中的 `account:bigmodel-*` / `account:zai-*` 归一为 `zhipu`，其它 provider 去掉 `account:` 前缀
+- **旧版本兜底**：没有 `model_usage` 表时回退 `turn_usage`（按轮聚合，因此没有模型名）
+- **费用**：ZCode 表里没有成本字段，按本应用单价库估算；订阅制套餐也可只关注 token 用量
+
+### 8) 豆包 / 火山方舟（Doubao）接入
+
+支持两种方式：
+
+1. **火山方舟 API 专用透明代理（推荐，无需修改全局默认上游）**：把调用豆包 / 火山方舟的 `base_url` 改成 `http://127.0.0.1:8765/doubao`，API Key 与模型名（如 `doubao-seed-2-0-pro`、`doubao-seed-1-6` 或推理接入点 `ep-xxxx`）保持不变：
+
+```python
+client = OpenAI(
+    api_key="你的火山方舟 ARK_API_KEY",  # 仅透传, 不保存
+    base_url="http://127.0.0.1:8765/doubao",
+)
+```
+
+- 自动剥离 `/doubao`（及多余的 `/v1`）并转发到 `https://ark.cn-beijing.volces.com/api/v3`
+- 兼容 Chat Completions 与 Responses API，自动提取缓存命中 Token 并归类到「豆包」来源（内置 8 款豆包系列模型单价）
+- 也可在「设置 → 透明代理上游」一键点击 `豆包 (火山方舟)` 预设
+
+2. **本地明文 JSONL 自动检测**：若在 `DOUBAO_HOME` / `%LOCALAPPDATA%\Doubao` / `~/Doubao` 的 `sessions/` 或 `usage/` 下存在明文 `.jsonl` 用量日志，每 3 秒自动增量入库。
+
+> 注：豆包普通桌面客户端（`%LOCALAPPDATA%\Doubao\User Data\sdk_storage\*\im.db`）的本地会话库为加密数据库，且不含按次计费 Token，因此仅展示桌面端探测状态，不做解密读取。
+
+### 9) 本地透明代理
 
 在你的程序里只改一行 API 地址（模型名和 Key 保持不变）：
 
@@ -108,9 +175,9 @@ client = OpenAI(
 ```
 
 - 流式请求自动注入 `stream_options.include_usage=true`，打字机体验不受影响
-- 上游地址可在设置页更换（Kimi / 智谱 / 通义等任何 OpenAI 兼容服务）
+- 上游地址可在设置页一键切换预设（DeepSeek / 豆包·火山方舟 / Kimi / 智谱 GLM 等任何 OpenAI 兼容服务），保存后立即生效
 
-### 7) HTTP 上报端点
+### 10) HTTP 上报端点
 
 ```bash
 curl -X POST http://127.0.0.1:8765/api/v1/usage \
@@ -126,8 +193,8 @@ curl -X POST http://127.0.0.1:8765/api/v1/usage \
 
 系统要求：Windows 10/11（含 WebView2 运行时）。
 
-1. 下载安装包 `Token Usage Tracker_0.4.0_x64-setup.exe`（或直接运行绿色版 `token-usage-tracker.exe`）
-2. 打开应用即可——本机存在 `~/.dsh`、`~/.claude/projects`、`~/.codex/sessions`、`~/.workbuddy/projects` 或 Hermes home 时自动检测即刻生效，到「看板」页等待数据点亮
+1. 下载安装包 `Token Usage Tracker_0.5.0_x64-setup.exe`（或直接运行绿色版 `token-usage-tracker.exe`）
+2. 打开应用即可——本机存在 `~/.dsh`、`~/.claude/projects`、`~/.codex/sessions`、`~/.workbuddy/projects`、Hermes home、`mimocode.db` 或 ZCode `db.sqlite` 时自动检测即刻生效，到「看板」页等待数据点亮
 
 ### 从源码构建
 
@@ -145,10 +212,12 @@ npm run tauri build    # 产出安装包
 
 ```bash
 cd src-tauri
-cargo test --lib                                                        # 58 项单元测试
+cargo test --lib                                                        # 71 项单元测试（另 6 项手动真实数据测试）
 cargo test --lib scan_real_codex_home -- --ignored --nocapture           # 用真实 ~/.codex 数据端到端核对(临时库, 不碰应用库)
 cargo test --lib scan_real_workbuddy_home -- --ignored --nocapture       # 同上, 针对 ~/.workbuddy
 cargo test --lib scan_real_hermes_home -- --ignored --nocapture          # 同上, 针对 Hermes state.db(主库 + profiles)
+cargo test --lib scan_real_mimo_home -- --ignored --nocapture            # 同上, 针对 MiMo mimocode.db
+cargo test --lib scan_real_zcode_home -- --ignored --nocapture           # 同上, 针对 ZCode model_usage/turn_usage
 # 自定义目录: $env:HERMES_HOME="D:\...\data\hermes-home"; cargo test --lib scan_real_hermes_home -- --ignored --nocapture
 cargo test --test integration                                           # 导入-统计-导出全链路
 cargo test --release --test integration perf_100k -- --ignored --nocapture   # 10 万行性能验收
@@ -173,6 +242,10 @@ token-usage-tracker/
 │  ├─ src/codex_watcher.rs  # Codex rollout token_count 增量检测
 │  ├─ src/workbuddy_watcher.rs  # WorkBuddy rawUsage 增量检测
 │  ├─ src/hermes_watcher.rs # Hermes Agent state.db 累计计数取增量
+│  ├─ src/mimo_watcher.rs   # MiMo Code mimocode.db assistant tokens 增量检测
+│  ├─ src/zcode_watcher.rs  # ZCode db.sqlite model_usage 逐次调用检测
+│  ├─ src/doubao_watcher.rs # 豆包本地明文 JSONL 检测与桌面端状态探测
+│  ├─ src/watcher_support.rs # 本机 SQLite 检测器共用只读连接/指纹
 │  └─ tests/integration.rs  # 端到端集成测试
 └─ scripts/                 # 图标生成等辅助脚本
 ```
@@ -191,12 +264,29 @@ token-usage-tracker/
 - Codex 的 rollout 格式若随版本变化，解析逻辑需同步更新；其 `total_token_usage` 在会话恢复时会继承上一会话，故只用于判断"累计值是否增长"，用量一律取 `last_token_usage`
 - WorkBuddy 的 jsonl 格式若随版本变化，解析逻辑需同步更新；其行内不含厂商字段，故 WorkBuddy 记录的厂商留空（需在设置页按模型名自定义单价才能估算费用）
 - Hermes Agent 的 `state.db` schema 若随版本变化，解析逻辑需同步更新；本工具按其当前 schema（`session_model_usage` 优先、`sessions` 兜底）读取，schema 漂移时会退化为更粗的会话总量而不是丢数据
+- MiMo Code 的 `mimocode.db` 若改用新的消息/用量结构，解析逻辑需同步更新；当前按 OpenCode 风格的 `message.data.tokens` 读取
+- ZCode 的 `model_usage` schema 若随版本变化，解析逻辑需同步更新；旧版本会自动回退 `turn_usage`，但回退数据没有模型名
+- ZCode 订阅套餐的 `model_usage` 不含成本字段，费用只能用本应用单价库估算；如不希望显示估算值，可删除对应模型的单价或在设置页按需覆盖
 - Hermes 只提供累计计数，没有逐次调用明细，所以一条记录代表"两次扫描之间的增量"，`上报次数`不等于真实 API 调用次数（Hermes 的 `api_call_count` 未入库）
 - 免安装（portable）版 Hermes 只能从**运行中的进程**反推数据目录，因此 Hermes 未运行时该通道暂时无数据（历史数据不会丢，Hermes 下次启动后按原时间补录）；要避免这种情况，可在设置页固化路径。已在本机实测 `Hermes Agent CN Desktop Portable`（schema v22，`data\hermes-home\state.db`）自动识别并正确入账
 - 应用未运行期间的多次调用，只能补记每会话最后一次（快照仅含最近一次调用的用量）
 - CSV 导入界面暂未开放（后端解析已实现并测试覆盖，计划在后续版本回归）
 
 ## 更新日志
+
+### v0.5.0
+
+- 🧠 接入 **MiMo Code** 自动检测：读取 `~/.local/share/mimocode/mimocode.db`（桌面版兼容 `%APPDATA%\Xiaomi MiMo\mimocode\mimocode.db`）的 assistant `tokens`，按 `message.id` 去重，自动识别模型/厂商/推理/缓存
+- 🧠 接入 **ZCode** 自动检测：读取 `~/.zcode/cli/db/db.sqlite` 的 `model_usage`，逐次调用入库（含重试），旧版本回退 `turn_usage`
+- 🫘 接入 **豆包（Doubao / 火山方舟）**：新增 `/doubao` 专用透明代理通道（无需改全局上游即可转发至 `ark.cn-beijing.volces.com/api/v3`，兼容 Chat Completions 与 Responses API）、8 款豆包系列模型内置单价及别名映射、设置页上游一键预设，以及本地明文 JSONL 检测与桌面端状态探测
+- 📊 **多元分析看板升级**：
+  - 新增 **使用日历点状图**（12 个月分块点阵，支持近 1 / 3 / 6 / 12 个月及年份切换，5 档颜色深度 + 活跃/连续天数统计）
+  - 新增 **按时段 7×24 热力图**（周一～周日 × 0～23 时，标出最忙时段与本地时区）
+  - 新增 **Token 结构与效率分析**（构成环形图 + 缓存命中率 / 单次均耗 / 日均消耗 / 输入输出比）与 **多维占比分布环形图**（模型 / 软件 / 厂商 / 项目 × Token / 费用 / 次数）
+  - 主趋势图支持「Token+费用 / 构成堆叠 / 调用次数」切换，排行支持多维度与多指标排序
+- 💰 内置价格库新增智谱 GLM 5.3 / GLM 5.3 Flash / FlashX、小米 MiMo V2.6 Pro / Flash、豆包 Seed 2.0 / 1.6 / 1.5 系列，模型名查找改为大小写不敏感（适配 ZCode 的 `GLM-5.3-Flash`）
+- 🐛 修复明细页行内编辑无法保存手改费用、时间输入框不回显更新的问题，并补充来源筛选与友好名称展示
+- 🐛 修复看板顶部状态横幅在仅本地通道运行时误亮黄灯的问题，以及透明代理此前固定写死 `deepseek` 厂商的问题
 
 ### v0.4.0
 
