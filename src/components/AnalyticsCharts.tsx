@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react'
 import type { EChartsOption } from 'echarts'
 
 import type { DistBucket, FlowLink, ModelPrice } from '../api/client'
+import { glassTooltip } from '../utils/chartTheme'
 import {
   costNumber,
   displayCost,
@@ -64,8 +65,8 @@ export function TokenFlowSankey({
     }
 
     const paletteByKind: Record<'src' | 'prov' | 'mdl', string> = {
-      src: '#2563eb',
-      prov: '#8b5cf6',
+      src: '#6366f1',
+      prov: '#a855f7',
       mdl: '#10b981',
     }
 
@@ -74,11 +75,12 @@ export function TokenFlowSankey({
       displayName: m.label,
       rawKey: m.raw,
       kind: m.kind,
-      itemStyle: { color: paletteByKind[m.kind] },
+      itemStyle: { color: paletteByKind[m.kind], borderRadius: 4 },
     }))
 
     const opt: EChartsOption = {
       tooltip: {
+        ...glassTooltip(isDark),
         trigger: 'item',
         formatter: (p: unknown) => {
           const item = p as {
@@ -91,22 +93,22 @@ export function TokenFlowSankey({
           if (item.dataType === 'edge' && item.data) {
             const s = nodeMeta.get(item.data.source ?? '')?.label ?? item.data.source
             const t = nodeMeta.get(item.data.target ?? '')?.label ?? item.data.target
-            return `${s} → ${t}<br/>${fmt(item.data.value ?? 0)}`
+            return `<strong>${s} → ${t}</strong><br/>${fmt(item.data.value ?? 0)}`
           }
-          return `${item.data?.displayName ?? ''}<br/>${fmt(item.value ?? 0)}`
+          return `<strong>${item.data?.displayName ?? ''}</strong><br/>${fmt(item.value ?? 0)}`
         },
       },
       series: [
         {
           type: 'sankey',
           left: 12,
-          right: 130,
+          right: 136,
           top: 12,
           bottom: 12,
-          nodeWidth: 14,
-          nodeGap: 10,
+          nodeWidth: 13,
+          nodeGap: 11,
           emphasis: { focus: 'adjacency' },
-          lineStyle: { color: 'gradient', curveness: 0.5, opacity: isDark ? 0.35 : 0.42 },
+          lineStyle: { color: 'gradient', curveness: 0.5, opacity: isDark ? 0.36 : 0.42 },
           label: {
             color: textColor,
             fontSize: 12,
@@ -176,8 +178,8 @@ export function ModelEfficiencyScatter({
   onSelectModel?: (model: string) => void
 }) {
   const isDark = useIsDark()
-  const textColor = isDark ? '#94a3b8' : '#64748b'
-  const splitColor = isDark ? '#262c3a' : '#e2e8f0'
+  const textColor = isDark ? '#8b9bb4' : '#64748b'
+  const splitColor = isDark ? 'rgba(255, 255, 255, 0.07)' : 'rgba(15, 23, 42, 0.07)'
 
   const { option, empty } = useMemo(() => {
     const pts = models
@@ -186,7 +188,8 @@ export function ModelEfficiencyScatter({
         const avgTok = Math.round(m.total_tokens / m.record_count)
         const totalCost = costNumber(m.cost_usd, cc)
         const avgCost = totalCost / m.record_count
-        const cacheRate = m.prompt_tokens > 0 ? (Math.min(m.cached_tokens, m.prompt_tokens) / m.prompt_tokens) * 100 : 0
+        const cacheRate =
+          m.prompt_tokens > 0 ? (Math.min(m.cached_tokens, m.prompt_tokens) / m.prompt_tokens) * 100 : 0
         return {
           name: m.key,
           value: [avgTok, Number(avgCost.toFixed(5)), totalCost, m.record_count, cacheRate],
@@ -196,6 +199,7 @@ export function ModelEfficiencyScatter({
     const maxCost = Math.max(...pts.map((p) => p.value[2]), 1e-6)
     const opt: EChartsOption = {
       tooltip: {
+        ...glassTooltip(isDark),
         trigger: 'item',
         formatter: (p: unknown) => {
           const item = p as { name?: string; value?: number[] }
@@ -216,15 +220,18 @@ export function ModelEfficiencyScatter({
         nameLocation: 'middle',
         nameGap: 26,
         nameTextStyle: { color: textColor, fontSize: 12 },
-        axisLabel: { color: textColor, formatter: (v: number) => (v >= 1000 ? `${(v / 1000).toFixed(0)}k` : `${v}`) },
-        splitLine: { lineStyle: { color: splitColor } },
+        axisLabel: {
+          color: textColor,
+          formatter: (v: number) => (v >= 1000 ? `${(v / 1000).toFixed(0)}k` : `${v}`),
+        },
+        splitLine: { lineStyle: { color: splitColor, type: 'dashed' } },
       },
       yAxis: {
         type: 'value',
         name: `单次均价 (${cc.display})`,
         nameTextStyle: { color: textColor, fontSize: 12 },
         axisLabel: { color: textColor },
-        splitLine: { lineStyle: { color: splitColor } },
+        splitLine: { lineStyle: { color: splitColor, type: 'dashed' } },
       },
       series: [
         {
@@ -232,12 +239,14 @@ export function ModelEfficiencyScatter({
           data: pts,
           symbolSize: (val: number[]) => {
             const ratio = Math.sqrt((val[2] ?? 0) / maxCost)
-            return Math.max(12, Math.min(46, 12 + ratio * 34))
+            return Math.max(14, Math.min(48, 14 + ratio * 34))
           },
           itemStyle: {
-            color: 'rgba(37, 99, 235, 0.72)',
-            borderColor: '#60a5fa',
+            color: 'rgba(99, 102, 241, 0.72)',
+            borderColor: '#818cf8',
             borderWidth: 1.5,
+            shadowBlur: 14,
+            shadowColor: 'rgba(99, 102, 241, 0.35)',
           },
           label: {
             show: true,
@@ -253,7 +262,7 @@ export function ModelEfficiencyScatter({
       ],
     }
     return { option: opt, empty: pts.length === 0 }
-  }, [models, cc, textColor, splitColor])
+  }, [models, cc, isDark, textColor, splitColor])
 
   return (
     <div className="panel">
@@ -351,7 +360,11 @@ export function CacheRateComparison({
                   style={{
                     width: `${Math.max(r.rate, 0.8)}%`,
                     background:
-                      r.rate >= 60 ? '#10b981' : r.rate >= 25 ? '#2563eb' : '#f59e0b',
+                      r.rate >= 60
+                        ? 'linear-gradient(90deg, #10b981, #34d399)'
+                        : r.rate >= 25
+                          ? 'linear-gradient(90deg, #6366f1, #38bdf8)'
+                          : 'linear-gradient(90deg, #f59e0b, #fbbf24)',
                   }}
                 />
               </div>
@@ -403,17 +416,13 @@ export function ModelCostSimulator({
       const hit = ranked.find((r) => r.price.model_name === targetModel)
       if (hit) return hit
     }
-    // 默认优先选 deepseek-v4-flash 或最便宜的一款
     return ranked.find((r) => r.price.model_name === 'deepseek-v4-flash') ?? ranked[0]
   }, [ranked, targetModel])
 
   const totalTokens = uncachedTokens + cachedTokens + completionTokens
-  const diffUsd =
-    selected && actualCostUsd !== null ? selected.simUsd - actualCostUsd : null
+  const diffUsd = selected && actualCostUsd !== null ? selected.simUsd - actualCostUsd : null
   const diffPct =
-    diffUsd !== null && actualCostUsd && actualCostUsd > 0
-      ? (diffUsd / actualCostUsd) * 100
-      : null
+    diffUsd !== null && actualCostUsd && actualCostUsd > 0 ? (diffUsd / actualCostUsd) * 100 : null
 
   return (
     <div className="panel">
@@ -453,7 +462,7 @@ export function ModelCostSimulator({
             </div>
             <div className="savings-box">
               <div className="stat-label">全部换为 {selected.price.model_name}</div>
-              <div className="savings-val" style={{ color: 'var(--accent)' }}>
+              <div className="savings-val" style={{ color: 'var(--accent-fg)' }}>
                 {displayCost(selected.simUsd, cc)}
               </div>
               <div className="stat-hint">
@@ -466,9 +475,7 @@ export function ModelCostSimulator({
               </div>
               <div
                 className="savings-val"
-                style={
-                  diffUsd !== null && diffUsd > 0 ? { color: 'var(--warn)' } : undefined
-                }
+                style={diffUsd !== null && diffUsd > 0 ? { color: 'var(--warn)' } : undefined}
               >
                 {diffUsd === null
                   ? '-'

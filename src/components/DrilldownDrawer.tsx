@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { EChartsOption } from 'echarts'
+import { CheckCircle2, CircleDashed, Radio, X } from 'lucide-react'
 
 import {
   getHourlyTrend,
@@ -21,6 +22,7 @@ import {
   type WorkBuddyWatcherInfo,
   type ZcodeWatcherInfo,
 } from '../api/client'
+import { glassTooltip, vLinear } from '../utils/chartTheme'
 import {
   displayCost,
   fmtDate,
@@ -65,8 +67,8 @@ export default function DrilldownDrawer({
   onClose: () => void
 }) {
   const isDark = useIsDark()
-  const textColor = isDark ? '#94a3b8' : '#64748b'
-  const splitColor = isDark ? '#262c3a' : '#e2e8f0'
+  const textColor = isDark ? '#8b9bb4' : '#64748b'
+  const splitColor = isDark ? 'rgba(255, 255, 255, 0.07)' : 'rgba(15, 23, 42, 0.07)'
 
   const [dayHourly, setDayHourly] = useState<HourTrendPoint[]>([])
   const [dayRecords, setDayRecords] = useState<UsageRecord[]>([])
@@ -111,6 +113,7 @@ export default function DrilldownDrawer({
   const dayHourlyOpt = useMemo<EChartsOption>(() => {
     return {
       tooltip: {
+        ...glassTooltip(isDark),
         trigger: 'axis',
         valueFormatter: (v) => fmtTokens(Number(v)),
       },
@@ -119,27 +122,33 @@ export default function DrilldownDrawer({
         type: 'category',
         data: dayHourly.map((p) => `${Number(p.hour.slice(11))}:00`),
         axisLabel: { interval: 3, color: textColor },
+        axisLine: { show: false },
+        axisTick: { show: false },
       },
       yAxis: {
         type: 'value',
         axisLabel: { color: textColor },
-        splitLine: { lineStyle: { color: splitColor } },
+        splitLine: { lineStyle: { color: splitColor, type: 'dashed' } },
       },
       series: [
         {
           name: 'Token',
           type: 'bar',
           data: dayHourly.map((p) => p.total_tokens),
-          itemStyle: { color: '#2563eb', borderRadius: [3, 3, 0, 0] },
+          itemStyle: {
+            color: vLinear('#6366f1', 'rgba(99, 102, 241, 0.28)'),
+            borderRadius: [5, 5, 0, 0],
+          },
           barMaxWidth: 16,
         },
       ],
     }
-  }, [dayHourly, textColor, splitColor])
+  }, [dayHourly, isDark, textColor, splitColor])
 
   const sessionChartOpt = useMemo<EChartsOption>(() => {
     return {
       tooltip: {
+        ...glassTooltip(isDark),
         trigger: 'axis',
         valueFormatter: (v) => fmtTokens(Number(v)),
       },
@@ -149,11 +158,12 @@ export default function DrilldownDrawer({
         type: 'category',
         data: sessionTurns.map((t) => `#${t.step}`),
         axisLabel: { color: textColor },
+        axisLine: { show: false },
       },
       yAxis: {
         type: 'value',
         axisLabel: { color: textColor },
-        splitLine: { lineStyle: { color: splitColor } },
+        splitLine: { lineStyle: { color: splitColor, type: 'dashed' } },
       },
       series: [
         {
@@ -161,16 +171,16 @@ export default function DrilldownDrawer({
           type: 'line',
           stack: 'ctx',
           smooth: true,
-          areaStyle: { opacity: 0.3 },
+          areaStyle: { opacity: 0.25 },
           data: sessionTurns.map((t) => Math.max(0, t.prompt_tokens - Math.min(t.cached_tokens, t.prompt_tokens))),
-          itemStyle: { color: '#2563eb' },
+          itemStyle: { color: '#6366f1' },
         },
         {
           name: '缓存命中',
           type: 'line',
           stack: 'ctx',
           smooth: true,
-          areaStyle: { opacity: 0.3 },
+          areaStyle: { opacity: 0.25 },
           data: sessionTurns.map((t) => Math.min(t.cached_tokens, t.prompt_tokens)),
           itemStyle: { color: '#10b981' },
         },
@@ -179,13 +189,13 @@ export default function DrilldownDrawer({
           type: 'line',
           stack: 'ctx',
           smooth: true,
-          areaStyle: { opacity: 0.3 },
+          areaStyle: { opacity: 0.25 },
           data: sessionTurns.map((t) => t.completion_tokens),
           itemStyle: { color: '#f59e0b' },
         },
       ],
     }
-  }, [sessionTurns, textColor, splitColor])
+  }, [sessionTurns, isDark, textColor, splitColor])
 
   if (!drawer) return null
 
@@ -200,8 +210,12 @@ export default function DrilldownDrawer({
     <div className="drawer-backdrop" onClick={onClose}>
       <div className="drawer-panel" onClick={(e) => e.stopPropagation()}>
         <div className="drawer-head">
-          <h3>{title}</h3>
-          <button className="btn" onClick={onClose}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            {drawer.kind === 'channels' && <Radio size={17} style={{ color: 'var(--accent-fg)' }} />}
+            <h3>{title}</h3>
+          </div>
+          <button className="btn small" onClick={onClose} title="关闭 (Esc)">
+            <X size={14} />
             关闭
           </button>
         </div>
@@ -214,7 +228,7 @@ export default function DrilldownDrawer({
                   {drawer.day} 按小时 Token 分布
                 </div>
                 {loading ? (
-                  <p className="muted">加载中…</p>
+                  <div className="skeleton" style={{ height: 210 }} />
                 ) : (
                   <Chart option={dayHourlyOpt} height={210} />
                 )}
@@ -227,32 +241,34 @@ export default function DrilldownDrawer({
                 {dayRecords.length === 0 ? (
                   <p className="muted">该日无匹配记录</p>
                 ) : (
-                  <table className="data-table recent-table">
-                    <thead>
-                      <tr>
-                        <th>时间</th>
-                        <th>模型</th>
-                        <th className="num">Token</th>
-                        <th className="num">费用</th>
-                        <th>来源</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {dayRecords.map((r) => (
-                        <tr key={r.id}>
-                          <td className="num">{fmtDate(r.recorded_at).slice(11)}</td>
-                          <td>{r.model_name || '-'}</td>
-                          <td className="num">
-                            ↑{fmtTokens(r.prompt_tokens)} ↓{fmtTokens(r.completion_tokens)}
-                          </td>
-                          <td className="num">{displayCost(r.cost_usd, cc)}</td>
-                          <td>
-                            <span className="tag">{sourceShort(r.source)}</span>
-                          </td>
+                  <div className="table-wrap">
+                    <table className="data-table recent-table">
+                      <thead>
+                        <tr>
+                          <th>时间</th>
+                          <th>模型</th>
+                          <th className="num">Token</th>
+                          <th className="num">费用</th>
+                          <th>来源</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                      </thead>
+                      <tbody>
+                        {dayRecords.map((r) => (
+                          <tr key={r.id}>
+                            <td className="num">{fmtDate(r.recorded_at).slice(11)}</td>
+                            <td>{r.model_name || '-'}</td>
+                            <td className="num">
+                              ↑{fmtTokens(r.prompt_tokens)} ↓{fmtTokens(r.completion_tokens)}
+                            </td>
+                            <td className="num">{displayCost(r.cost_usd, cc)}</td>
+                            <td>
+                              <span className="tag">{sourceShort(r.source)}</span>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
                 )}
               </div>
             </>
@@ -285,10 +301,15 @@ export default function DrilldownDrawer({
               <div>
                 <div className="muted" style={{ fontSize: 12, marginBottom: 6 }}>
                   会话 ID: <code>{drawer.session.session_id}</code>
-                  {drawer.session.project && <> · 项目: <code>{drawer.session.project}</code></>}
+                  {drawer.session.project && (
+                    <>
+                      {' '}
+                      · 项目: <code>{drawer.session.project}</code>
+                    </>
+                  )}
                 </div>
                 {loading ? (
-                  <p className="muted">加载逐轮趋势中…</p>
+                  <div className="skeleton" style={{ height: 240 }} />
                 ) : sessionTurns.length === 0 ? (
                   <p className="muted">未找到逐轮记录</p>
                 ) : (
@@ -301,30 +322,32 @@ export default function DrilldownDrawer({
                   <div className="muted" style={{ fontSize: 12, marginBottom: 6 }}>
                     逐轮明细（共 {sessionTurns.length} 轮）
                   </div>
-                  <table className="data-table recent-table">
-                    <thead>
-                      <tr>
-                        <th>轮次</th>
-                        <th>时间</th>
-                        <th className="num">输入</th>
-                        <th className="num">缓存</th>
-                        <th className="num">输出</th>
-                        <th className="num">费用</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {sessionTurns.map((t) => (
-                        <tr key={t.step}>
-                          <td className="num">#{t.step}</td>
-                          <td className="num">{fmtDate(t.recorded_at)}</td>
-                          <td className="num">{fmtTokens(t.prompt_tokens)}</td>
-                          <td className="num">{fmtTokens(t.cached_tokens)}</td>
-                          <td className="num">{fmtTokens(t.completion_tokens)}</td>
-                          <td className="num">{displayCost(t.cost_usd, cc)}</td>
+                  <div className="table-wrap">
+                    <table className="data-table recent-table">
+                      <thead>
+                        <tr>
+                          <th>轮次</th>
+                          <th>时间</th>
+                          <th className="num">输入</th>
+                          <th className="num">缓存</th>
+                          <th className="num">输出</th>
+                          <th className="num">费用</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                      </thead>
+                      <tbody>
+                        {sessionTurns.map((t) => (
+                          <tr key={t.step}>
+                            <td className="num">#{t.step}</td>
+                            <td className="num">{fmtDate(t.recorded_at)}</td>
+                            <td className="num">{fmtTokens(t.prompt_tokens)}</td>
+                            <td className="num">{fmtTokens(t.cached_tokens)}</td>
+                            <td className="num">{fmtTokens(t.completion_tokens)}</td>
+                            <td className="num">{displayCost(t.cost_usd, cc)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
                 </div>
               )}
             </>
@@ -460,21 +483,25 @@ function ChannelsDetail({ channels }: { channels: ChannelStatuses }) {
         <div
           key={r.name}
           style={{
-            padding: '10px 12px',
-            borderRadius: 8,
+            padding: '11px 14px',
+            borderRadius: 11,
             border: '1px solid var(--border)',
             background: 'var(--bg-subtle)',
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
             <strong>{r.name}</strong>
-            <span className={r.ok ? 'ok-text' : 'warn-text'} style={{ fontSize: 12 }}>
-              {r.ok ? '● 运行中' : '○ 未就绪'}
+            <span
+              className={r.ok ? 'ok-text' : 'warn-text'}
+              style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4, fontWeight: 500 }}
+            >
+              {r.ok ? <CheckCircle2 size={13} /> : <CircleDashed size={13} />}
+              {r.ok ? '运行中' : '未就绪'}
             </span>
           </div>
           <div
-            className="muted"
-            style={{ fontSize: 12, marginTop: 4, wordBreak: 'break-all' }}
+            className="muted mono"
+            style={{ fontSize: 11.5, marginTop: 4, wordBreak: 'break-all' }}
           >
             {r.detail}
           </div>

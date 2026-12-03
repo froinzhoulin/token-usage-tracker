@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
+import { Copy, Download, FileText, Image as ImageIcon, X } from 'lucide-react'
 
 import {
   getAnalyticsInsights,
@@ -341,7 +342,8 @@ export default function ReportModal({
               ))}
             </div>
           </div>
-          <button className="btn" onClick={onClose}>
+          <button className="btn small" onClick={onClose}>
+            <X size={14} />
             关闭
           </button>
         </div>
@@ -364,16 +366,20 @@ export default function ReportModal({
               </button>
             </div>
             <div className="row" style={{ gap: 8 }}>
-              <button className="btn" onClick={() => setShowMd((v) => !v)}>
+              <button className="btn small" onClick={() => setShowMd((v) => !v)}>
+                <FileText size={13} />
                 {showMd ? '看卡片预览' : '看 Markdown'}
               </button>
-              <button className="btn" onClick={handleCopyMd} disabled={!summary}>
+              <button className="btn small" onClick={handleCopyMd} disabled={!summary}>
+                <Copy size={13} />
                 复制 Markdown
               </button>
-              <button className="btn" onClick={handleSaveMd} disabled={!summary}>
+              <button className="btn small" onClick={handleSaveMd} disabled={!summary}>
+                <Download size={13} />
                 保存 .md
               </button>
-              <button className="btn primary" onClick={handleExportPng} disabled={!summary}>
+              <button className="btn primary small" onClick={handleExportPng} disabled={!summary}>
+                <ImageIcon size={13} />
                 导出高清 PNG 长图
               </button>
             </div>

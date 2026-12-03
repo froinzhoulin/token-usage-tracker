@@ -1,4 +1,22 @@
 import { useEffect, useMemo, useState } from 'react'
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Coins,
+  DatabaseBackup,
+  Download,
+  FolderOpen,
+  Globe,
+  HardDrive,
+  Monitor,
+  Moon,
+  Palette,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Sun,
+  Wallet,
+} from 'lucide-react'
 
 import {
   backupDb,
@@ -19,7 +37,13 @@ import {
   type SettingsView,
 } from '../api/client'
 import { fmtCostNumber } from '../utils/format'
-import { applyTheme, type ThemeMode } from '../utils/theme'
+import { applyTheme, useAccent, type AccentTheme, type ThemeMode } from '../utils/theme'
+
+const ACCENT_OPTIONS: { key: AccentTheme; label: string; color: string }[] = [
+  { key: 'indigo', label: '星云蓝紫', color: '#6366f1' },
+  { key: 'emerald', label: '极光青翠', color: '#10b981' },
+  { key: 'violet', label: '紫晶幻彩', color: '#a855f7' },
+]
 
 export default function SettingsPage() {
   const [settings, setSettingsState] = useState<SettingsView>({
@@ -31,6 +55,7 @@ export default function SettingsPage() {
     daily_budget_usd: null,
     theme: 'system',
   })
+  const [accent, setAccent] = useAccent()
   const [monthlyInput, setMonthlyInput] = useState('')
   const [dailyInput, setDailyInput] = useState('')
   const [prices, setPrices] = useState<ModelPrice[]>([])
@@ -38,6 +63,7 @@ export default function SettingsPage() {
   const [error, setError] = useState<string | null>(null)
   const [okMsg, setOkMsg] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [confirmRestore, setConfirmRestore] = useState(false)
 
   // 自定义单价表单
   const [newPrice, setNewPrice] = useState({
@@ -68,7 +94,7 @@ export default function SettingsPage() {
     window.setTimeout(() => {
       setError(null)
       setOkMsg(null)
-    }, 5000)
+    }, 4500)
   }
 
   useEffect(() => {
@@ -76,12 +102,8 @@ export default function SettingsPage() {
       .then((s) => {
         setSettingsState(s)
         const rate = s.display_currency === 'USD' ? 1 : s.usd_cny_rate
-        setMonthlyInput(
-          s.monthly_budget_usd ? (s.monthly_budget_usd * rate).toFixed(2) : '',
-        )
-        setDailyInput(
-          s.daily_budget_usd ? (s.daily_budget_usd * rate).toFixed(2) : '',
-        )
+        setMonthlyInput(s.monthly_budget_usd ? (s.monthly_budget_usd * rate).toFixed(2) : '')
+        setDailyInput(s.daily_budget_usd ? (s.daily_budget_usd * rate).toFixed(2) : '')
       })
       .catch((e) => flash(String(e), true))
     listPrices().then(setPrices).catch((e) => flash(String(e), true))
@@ -89,13 +111,14 @@ export default function SettingsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  async function saveSettings() {
+  async function saveSettings(override?: Partial<SettingsView>) {
     try {
-      const rate = settings.display_currency === 'USD' ? 1 : settings.usd_cny_rate || 7.1
+      const merged = { ...settings, ...override }
+      const rate = merged.display_currency === 'USD' ? 1 : merged.usd_cny_rate || 7.1
       const mVal = Number(monthlyInput)
       const dVal = Number(dailyInput)
       const payload: SettingsView = {
-        ...settings,
+        ...merged,
         monthly_budget_usd:
           monthlyInput.trim() && !Number.isNaN(mVal) && mVal > 0 ? mVal / rate : null,
         daily_budget_usd:
@@ -104,9 +127,8 @@ export default function SettingsPage() {
       await setSettings(payload)
       setSettingsState(payload)
       applyTheme(payload.theme as ThemeMode)
-      // 保存后立刻回读生效状态: Hermes 检测器每轮都重新读设置, 无需重启
       hermesStatus().then(setHmInfo).catch(() => {})
-      flash('设置已保存')
+      flash('设置已保存并立即生效')
     } catch (e) {
       flash(String(e), true)
     }
@@ -159,7 +181,7 @@ export default function SettingsPage() {
       const target = await pickSavePath(payload.file_name, ['csv'])
       if (!target) return
       await writeTextFile(target, payload.content)
-      flash(`已导出 ${payload.rows} 条到 ${target}`)
+      flash(`已导出 ${payload.rows} 条记录到 ${target}`)
     } catch (e) {
       flash(String(e), true)
     } finally {
@@ -178,14 +200,14 @@ export default function SettingsPage() {
     }
   }
 
-  async function handleRestore() {
-    if (!window.confirm('恢复将用备份文件覆盖当前全部数据，确认继续？')) return
+  async function executeRestore() {
+    setConfirmRestore(false)
     try {
       const src = await pickOpenPath(['db'], '备份文件')
       if (!src) return
       const n = await restoreDb(src)
-      flash(`恢复成功，当前共 ${n} 条记录（建议重启应用刷新）`)
-      window.setTimeout(() => window.location.reload(), 800)
+      flash(`恢复成功，当前共 ${n} 条记录（即将刷新界面）`)
+      window.setTimeout(() => window.location.reload(), 900)
     } catch (e) {
       flash(String(e), true)
     }
@@ -193,171 +215,247 @@ export default function SettingsPage() {
 
   return (
     <div className="page">
+      {okMsg && (
+        <div className="toast-float ok">
+          <CheckCircle2 size={15} />
+          <span>{okMsg}</span>
+        </div>
+      )}
+      {error && (
+        <div className="toast-float err">
+          <AlertTriangle size={15} />
+          <span>{error}</span>
+        </div>
+      )}
+
       <div className="page-header">
-        <h2>设置</h2>
+        <div className="workbench-title-group">
+          <h2>系统设置</h2>
+          <span className="muted" style={{ fontSize: 12.5 }}>
+            外观微光主题、预算水位、透明代理上游与本地模型单价库管理
+          </span>
+        </div>
       </div>
 
-      {error && <div className="error-box">{error}</div>}
-      {okMsg && <div className="ok-box">{okMsg}</div>}
+      {/* ── 第一行 Bento：外观主题 & 预算币种 ── */}
+      <div className="settings-grid">
+        <div className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <div className="panel-head" style={{ marginBottom: 0 }}>
+            <h3 style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+              <Palette size={15} style={{ color: 'var(--accent-fg)' }} />
+              外观与微光主色
+            </h3>
+          </div>
 
-      <div className="panel">
-        <h3>透明代理上游（自动检测转发目标）</h3>
-        <div className="row">
-          <input
-            className="wide-input"
-            value={settings.collector_upstream}
-            onChange={(e) => setSettingsState({ ...settings, collector_upstream: e.target.value })}
-            placeholder="https://api.deepseek.com"
-          />
-          <button className="btn primary" onClick={saveSettings}>
-            保存设置
-          </button>
+          <div className="theme-mode-cards">
+            {(
+              [
+                { mode: 'system', label: '跟随系统', icon: <Monitor size={18} /> },
+                { mode: 'light', label: '浅色毛玻璃', icon: <Sun size={18} /> },
+                { mode: 'dark', label: '深色微光', icon: <Moon size={18} /> },
+              ] as { mode: ThemeMode; label: string; icon: JSX.Element }[]
+            ).map((item) => (
+              <button
+                key={item.mode}
+                type="button"
+                className={`theme-mode-card ${settings.theme === item.mode ? 'active' : ''}`}
+                onClick={() => {
+                  applyTheme(item.mode)
+                  saveSettings({ theme: item.mode })
+                }}
+              >
+                {item.icon}
+                <span>{item.label}</span>
+              </button>
+            ))}
+          </div>
+
+          <div>
+            <div className="muted" style={{ fontSize: 12, marginBottom: 8 }}>
+              环境光晕配色（即时生效）
+            </div>
+            <div className="accent-swatch-row">
+              {ACCENT_OPTIONS.map((opt) => (
+                <button
+                  key={opt.key}
+                  type="button"
+                  className={`accent-chip ${accent === opt.key ? 'active' : ''}`}
+                  onClick={() => setAccent(opt.key)}
+                >
+                  <span className="swatch-dot" style={{ background: opt.color }} />
+                  <span>{opt.label}</span>
+                </button>
+              ))}
+            </div>
+          </div>
         </div>
-        <div className="row" style={{ marginTop: 8 }}>
-          <span className="muted" style={{ fontSize: 12 }}>快捷预设：</span>
-          {[
-            { label: 'DeepSeek', url: 'https://api.deepseek.com' },
-            { label: '豆包 (火山方舟)', url: 'https://ark.cn-beijing.volces.com/api/v3' },
-            { label: 'Kimi (月之暗面)', url: 'https://api.moonshot.cn/v1' },
-            { label: '智谱 GLM', url: 'https://open.bigmodel.cn/api/paas/v4' },
-          ].map((preset) => (
-            <button
-              key={preset.label}
-              type="button"
-              className="btn small"
-              onClick={() => setSettingsState({ ...settings, collector_upstream: preset.url })}
-            >
-              {preset.label}
+
+        <div className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div className="panel-head" style={{ marginBottom: 0 }}>
+            <h3 style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+              <Wallet size={15} style={{ color: 'var(--accent-fg)' }} />
+              币种与预算水位预警
+            </h3>
+            <button className="btn primary small" onClick={() => saveSettings()}>
+              <Save size={13} />
+              保存
             </button>
-          ))}
-        </div>
-        <p className="muted" style={{ marginTop: 6 }}>
-          代理会把「上报」页所示地址收到的 /chat/completions 或 /responses 请求转发到这里，保存后立即生效。
-          若只想单独代理豆包而不改默认上游，可直接把客户端 <code>base_url</code> 指向{' '}
-          <code>http://127.0.0.1:8765/doubao</code>。
-        </p>
-      </div>
+          </div>
 
-      <div className="panel">
-        <h3>Hermes Agent 数据目录（可选）</h3>
-        <div className="row">
-          <input
-            className="wide-input"
-            value={settings.hermes_home}
-            onChange={(e) => setSettingsState({ ...settings, hermes_home: e.target.value })}
-            placeholder="留空 = 自动探测（%LOCALAPPDATA%\hermes 或 ~/.hermes）"
-          />
-          <button className="btn" onClick={browseHermesHome}>
-            浏览…
-          </button>
-          <button className="btn primary" onClick={saveSettings}>
-            保存设置
-          </button>
-        </div>
-        <p className="muted" style={{ marginTop: 6 }}>
-          Hermes 的会话与用量存在 <code>state.db</code>（SQLite）。自动探测顺序：
-          <code>HERMES_HOME</code> → <code>%LOCALAPPDATA%\hermes</code> / <code>~/.hermes</code>
-          （含各命名 profile）→ <strong>从正在运行的 Hermes 进程反推免安装目录</strong>。
-          免安装（portable）版在 Hermes 运行时会被自动识别；若希望 Hermes 没开时也持续检测，
-          在这里固化路径即可（填免安装根目录、<code>…\data\hermes-home</code> 或 <code>state.db</code> 都行）。
-          保存后无需重启、约 3 秒内生效；留空则恢复自动探测。
-        </p>
-        {hmInfo && (
-          <p className={hmInfo.started && !hmInfo.error ? 'ok-text' : 'warn-text'}>
-            {hmInfo.started && !hmInfo.error ? '✓' : '⚠'} 当前：
-            {hmInfo.state_db ? <code>{hmInfo.state_db}</code> : '未定位到 state.db'}
-            {hmInfo.error ? ` · ${hmInfo.error}` : ''}
-          </p>
-        )}
-      </div>
-
-      <div className="panel">
-        <h3>预算水位与外观主题</h3>
-        <div className="row" style={{ gap: 14 }}>
-          <label>
-            月度预算（{settings.display_currency}）
-            <input
-              type="number"
-              min="0"
-              step="1"
-              placeholder="留空不限制"
-              value={monthlyInput}
-              onChange={(e) => setMonthlyInput(e.target.value)}
-              style={{ width: 120, marginLeft: 6 }}
-            />
-          </label>
-          <label>
-            日预算（{settings.display_currency}）
-            <input
-              type="number"
-              min="0"
-              step="0.5"
-              placeholder="留空不限制"
-              value={dailyInput}
-              onChange={(e) => setDailyInput(e.target.value)}
-              style={{ width: 120, marginLeft: 6 }}
-            />
-          </label>
-          <label>
-            界面主题
-            <select
-              value={settings.theme}
-              onChange={(e) => {
-                const next = e.target.value as ThemeMode
-                setSettingsState({ ...settings, theme: next })
-                applyTheme(next)
-              }}
-              style={{ marginLeft: 6 }}
-            >
-              <option value="system">跟随系统</option>
-              <option value="light">浅色模式</option>
-              <option value="dark">深色模式</option>
-            </select>
-          </label>
-          <button className="btn primary" onClick={saveSettings}>
-            保存设置
-          </button>
-        </div>
-        <p className="muted" style={{ marginTop: 6 }}>
-          设置月度或日度预算后，「总览仪表盘」会显示实时消耗水位条与月底预计花费预警。
-        </p>
-      </div>
-
-      <div className="panel">
-        <h3>展示币种</h3>
-        <div className="row">
-          <select
-            value={settings.display_currency}
-            onChange={(e) => setSettingsState({ ...settings, display_currency: e.target.value })}
-          >
-            <option value="CNY">人民币 (CNY)</option>
-            <option value="USD">美元 (USD)</option>
-          </select>
-          {settings.display_currency === 'CNY' && (
-            <label>
-              1 USD =
+          <div className="form-grid" style={{ gridTemplateColumns: '1fr 1fr' }}>
+            <div className="form-field">
+              <label>展示币种</label>
+              <select
+                value={settings.display_currency}
+                onChange={(e) => setSettingsState({ ...settings, display_currency: e.target.value })}
+              >
+                <option value="CNY">人民币 (CNY ¥)</option>
+                <option value="USD">美元 (USD $)</option>
+              </select>
+            </div>
+            {settings.display_currency === 'CNY' && (
+              <div className="form-field">
+                <label>汇率（1 USD = ? CNY）</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  value={settings.usd_cny_rate}
+                  onChange={(e) =>
+                    setSettingsState({ ...settings, usd_cny_rate: Number(e.target.value) || 7.1 })
+                  }
+                />
+              </div>
+            )}
+            <div className="form-field">
+              <label>月度预算（{settings.display_currency}）</label>
               <input
                 type="number"
-                step="0.01"
-                value={settings.usd_cny_rate}
-                onChange={(e) =>
-                  setSettingsState({ ...settings, usd_cny_rate: Number(e.target.value) || 7.1 })
-                }
+                min="0"
+                step="1"
+                placeholder="留空不限制"
+                value={monthlyInput}
+                onChange={(e) => setMonthlyInput(e.target.value)}
               />
-              CNY
-            </label>
-          )}
-          <button className="btn primary" onClick={saveSettings}>
-            保存设置
-          </button>
+            </div>
+            <div className="form-field">
+              <label>日度预算（{settings.display_currency}）</label>
+              <input
+                type="number"
+                min="0"
+                step="0.5"
+                placeholder="留空不限制"
+                value={dailyInput}
+                onChange={(e) => setDailyInput(e.target.value)}
+              />
+            </div>
+          </div>
+          <div className="muted" style={{ fontSize: 12 }}>
+            参考换算：{fmtCostNumber(100, cc)} ≈ 100 USD · 设置预算后仪表盘将展示实时水位条与月底预测预警。
+          </div>
         </div>
       </div>
 
+      {/* ── 第二行 Bento：透明代理上游 & Hermes 目录 ── */}
+      <div className="panel-grid">
+        <div className="panel">
+          <div className="panel-head">
+            <h3 style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+              <Globe size={15} style={{ color: 'var(--accent-fg)' }} />
+              透明代理默认上游
+            </h3>
+            <button className="btn primary small" onClick={() => saveSettings()}>
+              <Save size={13} />
+              保存
+            </button>
+          </div>
+          <div className="row">
+            <input
+              className="wide-input"
+              value={settings.collector_upstream}
+              onChange={(e) => setSettingsState({ ...settings, collector_upstream: e.target.value })}
+              placeholder="https://api.deepseek.com"
+            />
+          </div>
+          <div className="row" style={{ marginTop: 10, gap: 6 }}>
+            <span className="muted" style={{ fontSize: 12 }}>快捷预设：</span>
+            {[
+              { label: 'DeepSeek', url: 'https://api.deepseek.com' },
+              { label: '豆包 Ark', url: 'https://ark.cn-beijing.volces.com/api/v3' },
+              { label: 'Kimi', url: 'https://api.moonshot.cn/v1' },
+              { label: '智谱 GLM', url: 'https://open.bigmodel.cn/api/paas/v4' },
+            ].map((preset) => (
+              <button
+                key={preset.label}
+                type="button"
+                className="src-chip"
+                onClick={() => setSettingsState({ ...settings, collector_upstream: preset.url })}
+              >
+                {preset.label}
+              </button>
+            ))}
+          </div>
+          <p className="muted" style={{ marginTop: 10, marginBottom: 0, fontSize: 12 }}>
+            本地代理收到通用请求时将转发至此地址，保存后立即生效。豆包独立路由固定指向 <code>/doubao</code>。
+          </p>
+        </div>
+
+        <div className="panel">
+          <div className="panel-head">
+            <h3 style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+              <FolderOpen size={15} style={{ color: 'var(--accent-fg)' }} />
+              Hermes Agent 数据目录
+            </h3>
+            <div className="row" style={{ gap: 6 }}>
+              <button className="btn small" onClick={browseHermesHome}>
+                <FolderOpen size={13} />
+                浏览…
+              </button>
+              <button className="btn primary small" onClick={() => saveSettings()}>
+                <Save size={13} />
+                保存
+              </button>
+            </div>
+          </div>
+          <div className="row">
+            <input
+              className="wide-input"
+              value={settings.hermes_home}
+              onChange={(e) => setSettingsState({ ...settings, hermes_home: e.target.value })}
+              placeholder="留空 = 自动探测（%LOCALAPPDATA%\hermes 或 ~/.hermes）"
+            />
+          </div>
+          <p className="muted" style={{ marginTop: 10, marginBottom: 6, fontSize: 12 }}>
+            免安装版在运行时会自动识别；若希望离线时也持续检测，可在此固化目录或 <code>state.db</code> 路径。
+          </p>
+          {hmInfo && (
+            <div
+              className={hmInfo.started && !hmInfo.error ? 'ok-text' : 'warn-text'}
+              style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}
+            >
+              {hmInfo.started && !hmInfo.error ? <CheckCircle2 size={13} /> : <AlertTriangle size={13} />}
+              <span className="mono" style={{ wordBreak: 'break-all' }}>
+                {hmInfo.state_db || '未定位到 state.db'}
+                {hmInfo.error ? ` · ${hmInfo.error}` : ''}
+              </span>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* ── 模型单价库 ── */}
       <div className="panel">
         <div className="panel-head">
-          <h3>模型单价库（USD / 百万 Token）</h3>
+          <div>
+            <h3 style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+              <Coins size={15} style={{ color: 'var(--accent-fg)' }} />
+              模型单价库（USD / 百万 Token）
+            </h3>
+            <span className="muted" style={{ fontSize: 12 }}>
+              官方账单金额优先；单价库用于自动估算无账单记录的费用，支持新增或覆盖自定义模型
+            </span>
+          </div>
           <button
-            className="btn"
+            className="btn small"
             disabled={busy}
             onClick={async () => {
               try {
@@ -371,94 +469,126 @@ export default function SettingsPage() {
               }
             }}
           >
+            <RefreshCw size={13} />
             一键补算历史缺失费用
           </button>
         </div>
-        <p className="muted">
-          内置价格快照基于 2026-09 公开定价，可能随厂商调整；为“估算”费用所用，官方账单金额优先。可新增/覆盖自定义模型。
-        </p>
-        <table className="data-table price-table">
-          <thead>
-            <tr>
-              <th>厂商</th>
-              <th>模型</th>
-              <th>输入 $/M</th>
-              <th>输出 $/M</th>
-              <th>缓存输入 $/M</th>
-              <th>来源</th>
-            </tr>
-          </thead>
-          <tbody>
-            {prices.map((p) => (
-              <tr key={`${p.model_id}-${p.source}`}>
-                <td>{p.provider_name}</td>
-                <td>{p.model_name}</td>
-                <td className="num">{p.input_per_mtok}</td>
-                <td className="num">{p.output_per_mtok}</td>
-                <td className="num">{p.cached_input_per_mtok ?? '-'}</td>
-                <td>{p.source === 'custom' ? '自定义' : '内置'}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
 
-        <h4 style={{ marginTop: 16 }}>新增 / 覆盖自定义单价</h4>
-        <div className="form-grid">
-          <input
-            placeholder="厂商代码(如 moonshot)"
-            value={newPrice.provider_code}
-            onChange={(e) => setNewPrice({ ...newPrice, provider_code: e.target.value })}
-          />
-          <input
-            placeholder="厂商名(可选)"
-            value={newPrice.provider_name}
-            onChange={(e) => setNewPrice({ ...newPrice, provider_name: e.target.value })}
-          />
-          <input
-            placeholder="模型名 *"
-            value={newPrice.model_name}
-            onChange={(e) => setNewPrice({ ...newPrice, model_name: e.target.value })}
-          />
-          <input
-            placeholder="输入 $/M *"
-            type="number"
-            value={newPrice.input}
-            onChange={(e) => setNewPrice({ ...newPrice, input: e.target.value })}
-          />
-          <input
-            placeholder="输出 $/M *"
-            type="number"
-            value={newPrice.output}
-            onChange={(e) => setNewPrice({ ...newPrice, output: e.target.value })}
-          />
-          <input
-            placeholder="缓存输入 $/M"
-            type="number"
-            value={newPrice.cached}
-            onChange={(e) => setNewPrice({ ...newPrice, cached: e.target.value })}
-          />
-          <button className="btn primary" onClick={addCustomPrice}>
-            保存单价
-          </button>
+        <div className="table-wrap" style={{ maxHeight: 320, overflowY: 'auto' }}>
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>厂商</th>
+                <th>模型</th>
+                <th className="num">输入 $/M</th>
+                <th className="num">输出 $/M</th>
+                <th className="num">缓存输入 $/M</th>
+                <th>来源</th>
+              </tr>
+            </thead>
+            <tbody>
+              {prices.map((p) => (
+                <tr key={`${p.model_id}-${p.source}`}>
+                  <td>{p.provider_name}</td>
+                  <td className="mono">{p.model_name}</td>
+                  <td className="num">{p.input_per_mtok}</td>
+                  <td className="num">{p.output_per_mtok}</td>
+                  <td className="num">{p.cached_input_per_mtok ?? '-'}</td>
+                  <td>
+                    <span className={`tag ${p.source === 'custom' ? 'tag-project' : ''}`}>
+                      {p.source === 'custom' ? '自定义' : '内置'}
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+
+        <div style={{ marginTop: 16 }}>
+          <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 8 }}>新增 / 覆盖自定义单价</div>
+          <div className="form-grid">
+            <input
+              placeholder="厂商代码 (如 moonshot)"
+              value={newPrice.provider_code}
+              onChange={(e) => setNewPrice({ ...newPrice, provider_code: e.target.value })}
+            />
+            <input
+              placeholder="厂商名 (可选)"
+              value={newPrice.provider_name}
+              onChange={(e) => setNewPrice({ ...newPrice, provider_name: e.target.value })}
+            />
+            <input
+              placeholder="模型名 *"
+              value={newPrice.model_name}
+              onChange={(e) => setNewPrice({ ...newPrice, model_name: e.target.value })}
+            />
+            <input
+              placeholder="输入 $/M *"
+              type="number"
+              value={newPrice.input}
+              onChange={(e) => setNewPrice({ ...newPrice, input: e.target.value })}
+            />
+            <input
+              placeholder="输出 $/M *"
+              type="number"
+              value={newPrice.output}
+              onChange={(e) => setNewPrice({ ...newPrice, output: e.target.value })}
+            />
+            <input
+              placeholder="缓存输入 $/M"
+              type="number"
+              value={newPrice.cached}
+              onChange={(e) => setNewPrice({ ...newPrice, cached: e.target.value })}
+            />
+            <button className="btn primary" onClick={addCustomPrice}>
+              <Save size={13} />
+              保存单价
+            </button>
+          </div>
         </div>
       </div>
 
+      {/* ── 数据维护与本地备份 ── */}
       <div className="panel">
-        <h3>数据维护</h3>
-        <div className="row" style={{ gap: 8 }}>
+        <div className="panel-head">
+          <h3 style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+            <HardDrive size={15} style={{ color: 'var(--accent-fg)' }} />
+            本地数据维护与备份
+          </h3>
+        </div>
+        <div className="row" style={{ gap: 10 }}>
           <button className="btn" disabled={busy} onClick={handleExport}>
+            <Download size={14} />
             导出全部明细 CSV
           </button>
           <button className="btn" onClick={handleBackup}>
-            备份数据库
+            <DatabaseBackup size={14} />
+            备份 SQLite 数据库
           </button>
-          <button className="btn danger" onClick={handleRestore}>
-            从备份恢复…
-          </button>
+          {confirmRestore ? (
+            <div className="row" style={{ gap: 6 }}>
+              <span className="warn-text" style={{ fontSize: 12.5 }}>
+                恢复将覆盖当前全部本地记录，确认继续？
+              </span>
+              <button
+                className="btn small danger"
+                style={{ background: 'var(--error-bg)', fontWeight: 600 }}
+                onClick={executeRestore}
+              >
+                确认选择备份文件
+              </button>
+              <button className="btn small" onClick={() => setConfirmRestore(false)}>
+                取消
+              </button>
+            </div>
+          ) : (
+            <button className="btn danger" onClick={() => setConfirmRestore(true)}>
+              <RotateCcw size={14} />
+              从备份恢复…
+            </button>
+          )}
         </div>
-        <p className="muted" style={{ marginTop: 8 }}>
-          金额换算参考：{fmtCostNumber(100, cc)} ≈ 100 USD · 总Token单位换算使用 K/M 缩写。
-        </p>
       </div>
     </div>
   )

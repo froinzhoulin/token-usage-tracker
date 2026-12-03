@@ -3,6 +3,7 @@
 > 本地运行的 LLM Token 用量统计与分析桌面工具。
 > 自动检测 DeepSeek Harness / Claude Code / Codex / WorkBuddy / Hermes Agent / MiMo Code / ZCode / 豆包（Agent 编程模式 & 火山方舟）/ Antigravity / Qoder / Cursor / Trae 用量 · 本地透明代理采集 · 数据 100% 存本机，不上传任何东西。
 
+![Version](https://img.shields.io/badge/Version-v1.1.0-6366f1)
 ![Tauri 2](https://img.shields.io/badge/Tauri-2.x-24C8D8?logo=tauri&logoColor=white)
 ![React 18](https://img.shields.io/badge/React-18-61DAFB?logo=react&logoColor=black)
 ![Rust](https://img.shields.io/badge/Rust-stable-DEA584?logo=rust&logoColor=white)
@@ -221,7 +222,7 @@ curl -X POST http://127.0.0.1:8765/api/v1/usage \
 
 系统要求：Windows 10/11（含 WebView2 运行时）。
 
-1. 下载安装包 `Token Usage Tracker_0.5.0_x64-setup.exe`（或直接运行绿色版 `token-usage-tracker.exe`）
+1. 下载安装包 `Token Usage Tracker_1.1.0_x64-setup.exe`（或直接运行绿色版 `token-usage-tracker.exe`）
 2. 打开应用即可——本机存在 `~/.dsh`、`~/.claude/projects`、`~/.codex/sessions`、`~/.workbuddy/projects`、Hermes home、`mimocode.db` 或 ZCode `db.sqlite` 时自动检测即刻生效，到「看板」页等待数据点亮
 
 ### 从源码构建
@@ -258,10 +259,11 @@ cargo test --release --test integration perf_100k -- --ignored --nocapture   # 1
 
 ```
 token-usage-tracker/
-├─ src/                     # React 前端
+├─ src/                     # React 前端（Raycast / Bento 微光毛玻璃风）
 │  ├─ api/client.ts         #   Tauri IPC 封装 + 类型镜像
-│  ├─ pages/                #   看板 / 明细 / 上报 / 设置
-│  └─ components/ utils/ styles/
+│  ├─ pages/                #   看板 / 集成中心 / 明细 / 设置
+│  ├─ components/           #   TitleBar / Chart / Sparkline / Drawer / ReportModal 等
+│  └─ utils/ styles/        #   主题光晕 / ECharts 毛玻璃样式 / 全局设计系统
 ├─ src-tauri/
 │  ├─ src/commands/         # IPC 命令薄壳
 │  ├─ src/domain/           # 业务规则（记录/价格/统计/导入导出）
@@ -306,6 +308,24 @@ token-usage-tracker/
 - CSV 导入界面暂未开放（后端解析已实现并测试覆盖，计划在后续版本回归）
 
 ## 更新日志
+
+### v1.1.0
+
+- ✨ **Raycast / Bento 微光毛玻璃视觉全面焕新**：
+  - 引入轻量矢量图标库 `lucide-react`，全面替换旧版 Unicode 符号与系统 Emoji，统一线性图标体系
+  - 建立深色微光 / 浅色毛玻璃双表面层级与 1px 高光内描边，新增 **星云蓝紫 / 极光青翠 / 紫晶幻彩** 三套可即时切换的环境光晕主色
+  - 升级悬浮胶囊分段控制器、定制深浅色下拉框、等宽数字排版（`tabular-nums`）与首屏 Bento 骨架屏
+- 🪟 **Tauri 一体化无边框窗口与沉降式圆角画布**：
+  - 启用无边框自定义标题栏（`TitleBar`），支持窗口拖拽、双击最大化、快捷明暗与主色光晕切换、最小化/最大化/关闭控制；Web 预览模式下自动隐藏桌面窗口按钮
+  - 重构为通透左侧边栏 + 右侧沉降式圆角主画布（Inset Canvas）布局
+- 📊 **Bento 仪表盘与 ECharts 图表视觉精修**：
+  - 核心 KPI 主卡加入柔和径向光晕，`Sparkline` 升级为渐变面积折线 + 末端微光圆点；吸顶筛选栏升级为毛玻璃浮舱
+  - 封装统一毛玻璃 ECharts Tooltip（[chartTheme.ts](src/utils/chartTheme.ts)），柱状图改为垂直渐变圆角柱，网格线改为低对比度虚线，抽屉与周报弹窗增加背景毛玻璃模糊
+- 🔌 **采集页重构为「集成中心（Integration Hub）」**：
+  - 顶部新增本地透明代理网关状态横幅与一键复制地址；主体升级为零配置采集通道实时状态 Bento 卡片网格，以及带一键复制和可折叠 Python 示例的豆包 / OpenAI 代理接入卡
+- 🛠 **用量明细与系统设置页精致化**：
+  - 明细表新增来源色彩徽章、骨架加载态与空状态提示，将原生 `window.confirm` 删除确认替换为行内二次确认胶囊
+  - 系统设置页重组为 Bento 分组卡片，新增三态主题图标选择卡、主色光晕切换器、顶部悬浮毛玻璃 Toast 及行内备份恢复确认
 
 ### v1.0.0
 
@@ -380,7 +400,8 @@ token-usage-tracker/
 
 ## 路线图
 
-- [ ] 预算设置与阈值告警（应用内 / 系统通知）
+- [x] 预算设置与阈值告警（仪表盘实时水位条与月底预计花费预警）
+- [ ] 系统原生通知预警（超预算桌面推送）
 - [ ] CSV 导入界面回归 + Excel 导出
 - [ ] 界面国际化（i18n）
 - [ ] macOS / Linux 打包

@@ -1,4 +1,18 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
+import {
+  CalendarClock,
+  CircleDollarSign,
+  Layers,
+  LayoutGrid,
+  Monitor,
+  Moon,
+  PlugZap,
+  ShieldCheck,
+  SlidersHorizontal,
+  Sun,
+  TableProperties,
+} from 'lucide-react'
+
 import {
   getHealth,
   getSettings,
@@ -7,32 +21,38 @@ import {
   type HealthInfo,
   type SettingsView,
 } from './api/client'
+import TitleBar from './components/TitleBar'
 import Dashboard, { type AnalyticsView } from './pages/Dashboard'
 import Records from './pages/Records'
 import CollectPage from './pages/CollectPage'
 import SettingsPage from './pages/Settings'
-import { applyTheme, getStoredTheme, type ThemeMode } from './utils/theme'
+import {
+  applyTheme,
+  getStoredTheme,
+  useAccent,
+  type ThemeMode,
+} from './utils/theme'
 import './styles/global.css'
 
 type MainTab = 'analytics' | 'records' | 'collect' | 'settings'
 
-const ANALYTICS_NAV: { key: AnalyticsView; label: string; icon: string }[] = [
-  { key: 'overview', label: '总览仪表盘', icon: '◈' },
-  { key: 'cost', label: '成本与效率', icon: '◎' },
-  { key: 'sessions', label: '会话与项目', icon: '◫' },
-  { key: 'patterns', label: '时间与习惯', icon: '◷' },
+const ANALYTICS_NAV: { key: AnalyticsView; label: string; icon: ReactNode }[] = [
+  { key: 'overview', label: '总览仪表盘', icon: <LayoutGrid size={16} strokeWidth={1.9} /> },
+  { key: 'cost', label: '成本与效率', icon: <CircleDollarSign size={16} strokeWidth={1.9} /> },
+  { key: 'sessions', label: '会话与项目', icon: <Layers size={16} strokeWidth={1.9} /> },
+  { key: 'patterns', label: '时间与习惯', icon: <CalendarClock size={16} strokeWidth={1.9} /> },
 ]
 
-const MANAGE_NAV: { key: Exclude<MainTab, 'analytics'>; label: string; icon: string }[] = [
-  { key: 'records', label: '用量明细', icon: '☰' },
-  { key: 'collect', label: '采集与上报', icon: '⇄' },
-  { key: 'settings', label: '系统设置', icon: '⚙' },
+const MANAGE_NAV: { key: Exclude<MainTab, 'analytics'>; label: string; icon: ReactNode }[] = [
+  { key: 'collect', label: '集成中心', icon: <PlugZap size={16} strokeWidth={1.9} /> },
+  { key: 'records', label: '用量明细', icon: <TableProperties size={16} strokeWidth={1.9} /> },
+  { key: 'settings', label: '系统设置', icon: <SlidersHorizontal size={16} strokeWidth={1.9} /> },
 ]
 
-const THEME_CYCLE: { mode: ThemeMode; label: string; icon: string }[] = [
-  { mode: 'system', label: '跟随系统', icon: '◐' },
-  { mode: 'light', label: '浅色模式', icon: '☀' },
-  { mode: 'dark', label: '深色模式', icon: '☾' },
+const THEME_CYCLE: { mode: ThemeMode; label: string; icon: ReactNode }[] = [
+  { mode: 'system', label: '跟随系统', icon: <Monitor size={14} strokeWidth={1.9} /> },
+  { mode: 'light', label: '浅色毛玻璃', icon: <Sun size={14} strokeWidth={1.9} /> },
+  { mode: 'dark', label: '深色微光', icon: <Moon size={14} strokeWidth={1.9} /> },
 ]
 
 export default function App() {
@@ -40,6 +60,7 @@ export default function App() {
   const [analyticsView, setAnalyticsView] = useState<AnalyticsView>('overview')
   const [health, setHealth] = useState<HealthInfo | null>(null)
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => getStoredTheme())
+  const [accent, setAccent] = useAccent()
   const [settingsCache, setSettingsCache] = useState<SettingsView | null>(null)
 
   useEffect(() => {
@@ -59,6 +80,15 @@ export default function App() {
         }
       })
       .catch(() => {})
+
+    const syncTheme = (e: Event) => {
+      const custom = e as CustomEvent<{ mode?: ThemeMode }>
+      if (custom.detail?.mode) {
+        setThemeMode(custom.detail.mode)
+      }
+    }
+    window.addEventListener('app-theme-change', syncTheme)
+    return () => window.removeEventListener('app-theme-change', syncTheme)
   }, [])
 
   function cycleTheme() {
@@ -76,83 +106,93 @@ export default function App() {
   const themeInfo = THEME_CYCLE.find((t) => t.mode === themeMode) ?? THEME_CYCLE[0]
 
   return (
-    <div className="app-shell">
-      <aside className="sidebar">
-        <div className="sidebar-brand">
-          <div className="brand-mark">T</div>
-          <div className="brand-text">
-            <div className="brand-title">Token Tracker</div>
-            <div className="brand-ver" title={health?.db_path ?? ''}>
-              v{health?.app_version ?? '1.0.0'}
-              {!inTauri() && ' · 预览'}
-            </div>
-          </div>
-        </div>
+    <div className="app-viewport">
+      <div className="ambient-orb ambient-orb-1" aria-hidden="true" />
+      <div className="ambient-orb ambient-orb-2" aria-hidden="true" />
 
-        <nav className="sidebar-nav">
-          <div className="sidebar-group-label">数据分析</div>
-          {ANALYTICS_NAV.map((item) => {
-            const active = tab === 'analytics' && analyticsView === item.key
-            return (
+      <TitleBar
+        health={health}
+        themeMode={themeMode}
+        onCycleTheme={cycleTheme}
+        accent={accent}
+        onChangeAccent={setAccent}
+      />
+
+      <div className="app-shell">
+        <aside className="sidebar">
+          <nav className="sidebar-nav">
+            <div className="sidebar-group-label">数据分析</div>
+            {ANALYTICS_NAV.map((item) => {
+              const active = tab === 'analytics' && analyticsView === item.key
+              return (
+                <button
+                  key={item.key}
+                  className={`side-btn ${active ? 'active' : ''}`}
+                  onClick={() => {
+                    setTab('analytics')
+                    setAnalyticsView(item.key)
+                  }}
+                >
+                  <span className="side-ico">{item.icon}</span>
+                  <span>{item.label}</span>
+                </button>
+              )
+            })}
+
+            <div className="sidebar-group-label" style={{ marginTop: 10 }}>
+              接入与管理
+            </div>
+            {MANAGE_NAV.map((item) => (
               <button
                 key={item.key}
-                className={`side-btn ${active ? 'active' : ''}`}
-                onClick={() => {
-                  setTab('analytics')
-                  setAnalyticsView(item.key)
-                }}
+                className={`side-btn ${tab === item.key ? 'active' : ''}`}
+                onClick={() => setTab(item.key)}
               >
                 <span className="side-ico">{item.icon}</span>
                 <span>{item.label}</span>
               </button>
-            )
-          })}
+            ))}
+          </nav>
 
-          <div className="sidebar-group-label" style={{ marginTop: 14 }}>
-            数据与管理
-          </div>
-          {MANAGE_NAV.map((item) => (
+          <div className="sidebar-foot">
             <button
-              key={item.key}
-              className={`side-btn ${tab === item.key ? 'active' : ''}`}
-              onClick={() => setTab(item.key)}
+              className="theme-toggle-btn"
+              onClick={cycleTheme}
+              title="点击切换界面主题（跟随系统 / 浅色毛玻璃 / 深色微光）"
             >
-              <span className="side-ico">{item.icon}</span>
-              <span>{item.label}</span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                <span className="side-ico">{themeInfo.icon}</span>
+                <span>{themeInfo.label}</span>
+              </span>
+              <span className="muted" style={{ fontSize: 11 }}>
+                切换
+              </span>
             </button>
-          ))}
-        </nav>
+            <div className="sidebar-privacy">
+              <ShieldCheck size={13} strokeWidth={2} />
+              <span>本地离线存储 · 隐私安全</span>
+            </div>
+          </div>
+        </aside>
 
-        <div className="sidebar-foot">
-          <button
-            className="theme-toggle-btn"
-            onClick={cycleTheme}
-            title="点击切换界面主题（跟随系统 / 浅色 / 深色）"
-          >
-            <span className="side-ico">{themeInfo.icon}</span>
-            <span>{themeInfo.label}</span>
-          </button>
-          <div className="sidebar-privacy">100% 本地 SQLite · 零上传</div>
-        </div>
-      </aside>
+        <div className="main-area">
+          <main className="content">
+            {tab === 'analytics' && (
+              <Dashboard
+                view={analyticsView}
+                onChangeView={setAnalyticsView}
+                onOpenSettings={() => setTab('settings')}
+              />
+            )}
+            {tab === 'records' && <Records />}
+            {tab === 'collect' && <CollectPage />}
+            {tab === 'settings' && <SettingsPage />}
+          </main>
 
-      <div className="main-area">
-        <main className="content">
-          {tab === 'analytics' && (
-            <Dashboard
-              view={analyticsView}
-              onChangeView={setAnalyticsView}
-              onOpenSettings={() => setTab('settings')}
-            />
+          {health && !health.db_ready && inTauri() && (
+            <footer className="warn-bar">后端未就绪: {health.message}</footer>
           )}
-          {tab === 'records' && <Records />}
-          {tab === 'collect' && <CollectPage />}
-          {tab === 'settings' && <SettingsPage />}
-        </main>
-
-        {health && !health.db_ready && inTauri() && (
-          <footer className="warn-bar">后端未就绪: {health.message}</footer>
-        )}
+        </div>
       </div>
     </div>
   )

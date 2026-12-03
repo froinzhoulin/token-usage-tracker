@@ -1,5 +1,20 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { EChartsOption } from 'echarts'
+import {
+  Activity,
+  AlertTriangle,
+  ArrowRight,
+  Coins,
+  Compass,
+  FileBarChart2,
+  Filter,
+  Flame,
+  Sparkles,
+  TrendingDown,
+  TrendingUp,
+  X,
+  Zap,
+} from 'lucide-react'
 
 import {
   antigravityStatus,
@@ -66,6 +81,7 @@ import {
   sourceShort,
   todayLocal,
 } from '../utils/format'
+import { BENTO_PALETTE, glassTooltip, vLinear } from '../utils/chartTheme'
 import { useIsDark } from '../utils/theme'
 
 export type AnalyticsView = 'overview' | 'cost' | 'sessions' | 'patterns'
@@ -108,7 +124,7 @@ const METRIC_OPTIONS: { key: MetricKey; label: string }[] = [
   { key: 'calls', label: '次数' },
 ]
 
-const PALETTE = ['#2563eb', '#10b981', '#f59e0b', '#8b5cf6', '#ec4899', '#06b6d4', '#94a3b8']
+const PALETTE = BENTO_PALETTE
 
 interface ViewData {
   dash: DashboardData
@@ -184,8 +200,8 @@ export default function Dashboard({
   filterStateRef.current = { range, customFrom, customTo, source, modelFilter, projectFilter }
 
   const isDark = useIsDark()
-  const chartTextColor = isDark ? '#94a3b8' : '#64748b'
-  const chartSplitColor = isDark ? '#262c3a' : '#e2e8f0'
+  const chartTextColor = isDark ? '#8b9bb4' : '#64748b'
+  const chartSplitColor = isDark ? 'rgba(255, 255, 255, 0.07)' : 'rgba(15, 23, 42, 0.07)'
 
   useEffect(() => {
     getSettings().then(setSettings).catch(() => {})
@@ -419,7 +435,7 @@ export default function Dashboard({
 
   // ── 本地智能洞察(纯规则计算，零联网) ──
   const smartInsights = useMemo(() => {
-    const list: { kind: 'info' | 'good' | 'warn'; icon: string; text: string }[] = []
+    const list: { kind: 'info' | 'good' | 'warn'; icon: ReactNode; text: string }[] = []
     if (!vd) return list
 
     const topModel = vd.dash.by_model[0]
@@ -430,14 +446,21 @@ export default function Dashboard({
       const driver = topModel ? `，主力消耗模型为 ${topModel.key}` : ''
       list.push({
         kind: metrics.tokenDelta > 30 ? 'warn' : metrics.tokenDelta < -10 ? 'good' : 'info',
-        icon: metrics.tokenDelta > 30 ? '⚡' : metrics.tokenDelta < -10 ? '📉' : '📊',
+        icon:
+          metrics.tokenDelta > 30 ? (
+            <Zap size={14} strokeWidth={2.2} />
+          ) : metrics.tokenDelta < -10 ? (
+            <TrendingDown size={14} strokeWidth={2.2} />
+          ) : (
+            <TrendingUp size={14} strokeWidth={2.2} />
+          ),
         text: `${rangeLabel} Token 用量较上一等长周期${dir} ${abs}%${driver}`,
       })
     } else if (topSrc && metrics.total > 0) {
       const share = ((topSrc.total_tokens / metrics.total) * 100).toFixed(1)
       list.push({
         kind: 'info',
-        icon: '🧭',
+        icon: <Compass size={14} strokeWidth={2.2} />,
         text: `${rangeLabel}主力工具为 ${sourceLabel(topSrc.key)}（占 ${share}%），累计 ${fmtTokens(topSrc.total_tokens)} Tokens`,
       })
     }
@@ -447,7 +470,7 @@ export default function Dashboard({
       const savedText = savedUsd > 0.0001 ? `，估算已为你节省 ${displayCost(savedUsd, cc)}` : ''
       list.push({
         kind: metrics.cacheRate >= 45 ? 'good' : 'info',
-        icon: '💎',
+        icon: <Sparkles size={14} strokeWidth={2.2} />,
         text: `缓存命中率 ${metrics.cacheRate.toFixed(1)}%（命中 ${fmtTokens(metrics.cached)} Tokens）${savedText}`,
       })
     }
@@ -456,7 +479,7 @@ export default function Dashboard({
     if (bloated) {
       list.push({
         kind: 'warn',
-        icon: '🎈',
+        icon: <Flame size={14} strokeWidth={2.2} />,
         text: `检测到高上下文会话（${sourceLabel(bloated.source)} 单轮峰值 ${fmtTokens(bloated.max_single_prompt)} Tokens），适时新开会话可显著降本`,
       })
     } else if (
@@ -465,7 +488,7 @@ export default function Dashboard({
     ) {
       list.push({
         kind: 'warn',
-        icon: '⚠',
+        icon: <AlertTriangle size={14} strokeWidth={2.2} />,
         text: `按本月当前节奏，月底预计花费 ${displayCost(budgetSummary.projectedMonthUsd, cc)}，已超出月预算 ${displayCost(settings.monthly_budget_usd, cc)}`,
       })
     }
@@ -510,35 +533,51 @@ export default function Dashboard({
   // ── 1) 主趋势图 ──
   const trendOption = useMemo<EChartsOption>(() => {
     const axisCommon = {
-      axisLabel: { color: chartTextColor },
-      splitLine: { lineStyle: { color: chartSplitColor } },
+      axisLabel: { color: chartTextColor, fontSize: 11.5 },
+      splitLine: { lineStyle: { color: chartSplitColor, type: 'dashed' as const } },
     }
+    const barGrad = vLinear('#6366f1', 'rgba(99, 102, 241, 0.25)')
+    const callsArea = vLinear('rgba(168, 85, 247, 0.28)', 'rgba(168, 85, 247, 0.02)')
     if (isSingleDay) {
       const points = vd?.hourly ?? []
       const labels = points.map((p) => `${Number(p.hour.slice(11))}:00`)
       if (effectiveTrendMode === 'calls') {
         return {
-          tooltip: { trigger: 'axis', valueFormatter: (v) => `${Number(v)} 次` },
+          tooltip: { ...glassTooltip(isDark), trigger: 'axis', valueFormatter: (v) => `${Number(v)} 次` },
           grid: { left: 56, right: 24, top: 24, bottom: 26 },
-          xAxis: { type: 'category', data: labels, axisLabel: { interval: 3, color: chartTextColor } },
+          xAxis: {
+            type: 'category',
+            data: labels,
+            axisLabel: { interval: 3, color: chartTextColor },
+            axisLine: { show: false },
+            axisTick: { show: false },
+          },
           yAxis: [{ type: 'value', name: '次数', minInterval: 1, ...axisCommon }],
           series: [
             {
               name: '调用次数',
               type: 'line',
               smooth: true,
+              showSymbol: false,
               data: points.map((p) => p.record_count),
-              itemStyle: { color: '#8b5cf6' },
-              areaStyle: { color: 'rgba(139, 92, 246, 0.16)' },
+              itemStyle: { color: '#a855f7' },
+              lineStyle: { width: 2.2 },
+              areaStyle: { color: callsArea },
             },
           ],
         }
       }
       return {
-        tooltip: { trigger: 'axis' },
+        tooltip: { ...glassTooltip(isDark), trigger: 'axis' },
         legend: { data: ['Token', '费用'], textStyle: { color: chartTextColor } },
         grid: { left: 64, right: 64, top: 32, bottom: 26 },
-        xAxis: { type: 'category', data: labels, axisLabel: { interval: 3, color: chartTextColor } },
+        xAxis: {
+          type: 'category',
+          data: labels,
+          axisLabel: { interval: 3, color: chartTextColor },
+          axisLine: { show: false },
+          axisTick: { show: false },
+        },
         yAxis: [
           { type: 'value', name: 'Tokens', ...axisCommon },
           { type: 'value', name: '费用', splitLine: { show: false }, axisLabel: { color: chartTextColor } },
@@ -548,7 +587,7 @@ export default function Dashboard({
             name: 'Token',
             type: 'bar',
             data: points.map((p) => p.total_tokens),
-            itemStyle: { color: '#2563eb', borderRadius: [3, 3, 0, 0] },
+            itemStyle: { color: barGrad, borderRadius: [5, 5, 0, 0] },
             barMaxWidth: 16,
             tooltip: { valueFormatter: (v) => fmtTokens(Number(v)) },
           },
@@ -557,6 +596,8 @@ export default function Dashboard({
             type: 'line',
             yAxisIndex: 1,
             smooth: true,
+            showSymbol: false,
+            lineStyle: { width: 2.2 },
             data: points.map((p) => costNumber(p.cost_usd, cc)),
             itemStyle: { color: '#f59e0b' },
             tooltip: { valueFormatter: (v) => fmtCostNumber(Number(v), cc) },
@@ -571,26 +612,35 @@ export default function Dashboard({
     if (effectiveTrendMode === 'breakdown') {
       return {
         tooltip: {
+          ...glassTooltip(isDark),
           trigger: 'axis',
           axisPointer: { type: 'shadow' },
           valueFormatter: (v) => fmtTokens(Number(v)),
         },
         legend: { data: ['未缓存输入', '缓存命中', '输出'], textStyle: { color: chartTextColor } },
         grid: { left: 64, right: 24, top: 32, bottom: 26 },
-        xAxis: { type: 'category', data: days, axisLabel: { color: chartTextColor } },
+        xAxis: {
+          type: 'category',
+          data: days,
+          axisLabel: { color: chartTextColor },
+          axisLine: { show: false },
+          axisTick: { show: false },
+        },
         yAxis: [{ type: 'value', name: 'Tokens', ...axisCommon }],
         series: [
           {
             name: '未缓存输入',
             type: 'bar',
             stack: 'tok',
+            barMaxWidth: 26,
             data: points.map((p) => Math.max(0, p.prompt_tokens - Math.min(p.cached_tokens, p.prompt_tokens))),
-            itemStyle: { color: '#2563eb' },
+            itemStyle: { color: '#6366f1' },
           },
           {
             name: '缓存命中',
             type: 'bar',
             stack: 'tok',
+            barMaxWidth: 26,
             data: points.map((p) => Math.min(p.cached_tokens, p.prompt_tokens)),
             itemStyle: { color: '#10b981' },
           },
@@ -598,8 +648,9 @@ export default function Dashboard({
             name: '输出',
             type: 'bar',
             stack: 'tok',
+            barMaxWidth: 26,
             data: points.map((p) => p.completion_tokens),
-            itemStyle: { color: '#f59e0b', borderRadius: [3, 3, 0, 0] },
+            itemStyle: { color: '#f59e0b', borderRadius: [5, 5, 0, 0] },
           },
         ],
       }
@@ -607,18 +658,26 @@ export default function Dashboard({
 
     if (effectiveTrendMode === 'calls') {
       return {
-        tooltip: { trigger: 'axis', valueFormatter: (v) => `${Number(v)} 次` },
+        tooltip: { ...glassTooltip(isDark), trigger: 'axis', valueFormatter: (v) => `${Number(v)} 次` },
         grid: { left: 56, right: 24, top: 24, bottom: 26 },
-        xAxis: { type: 'category', data: days, axisLabel: { color: chartTextColor } },
+        xAxis: {
+          type: 'category',
+          data: days,
+          axisLabel: { color: chartTextColor },
+          axisLine: { show: false },
+          axisTick: { show: false },
+        },
         yAxis: [{ type: 'value', name: '次数', minInterval: 1, ...axisCommon }],
         series: [
           {
             name: '调用次数',
             type: 'line',
             smooth: true,
+            showSymbol: false,
+            lineStyle: { width: 2.2 },
             data: points.map((p) => p.record_count),
-            itemStyle: { color: '#8b5cf6' },
-            areaStyle: { color: 'rgba(139, 92, 246, 0.16)' },
+            itemStyle: { color: '#a855f7' },
+            areaStyle: { color: callsArea },
           },
         ],
       }
@@ -640,7 +699,7 @@ export default function Dashboard({
                     name: '尖峰',
                     coord: [idx, p.total_tokens],
                     value: 'Peak',
-                    itemStyle: { color: '#ef4444' },
+                    itemStyle: { color: '#f43f5e' },
                   }
                 : null,
             )
@@ -650,19 +709,22 @@ export default function Dashboard({
 
     const prevPts = vd?.insights.previous_trend ?? []
     const showCompare = comparePrev && prevPts.length > 0
-    // 将上周期每日趋势按索引对齐到当前横轴
-    const prevAligned = showCompare
-      ? points.map((_, idx) => prevPts[idx]?.total_tokens ?? 0)
-      : []
+    const prevAligned = showCompare ? points.map((_, idx) => prevPts[idx]?.total_tokens ?? 0) : []
 
     return {
-      tooltip: { trigger: 'axis' },
+      tooltip: { ...glassTooltip(isDark), trigger: 'axis' },
       legend: {
         data: showCompare ? ['总Token', '上周期Token', '费用'] : ['总Token', '费用'],
         textStyle: { color: chartTextColor },
       },
       grid: { left: 64, right: 64, top: 36, bottom: 26 },
-      xAxis: { type: 'category', data: days, axisLabel: { color: chartTextColor } },
+      xAxis: {
+        type: 'category',
+        data: days,
+        axisLabel: { color: chartTextColor },
+        axisLine: { show: false },
+        axisTick: { show: false },
+      },
       yAxis: [
         { type: 'value', name: 'Tokens', ...axisCommon },
         { type: 'value', name: '费用', splitLine: { show: false }, axisLabel: { color: chartTextColor } },
@@ -671,8 +733,9 @@ export default function Dashboard({
         {
           name: '总Token',
           type: 'bar',
+          barMaxWidth: 26,
           data: tokVals,
-          itemStyle: { color: '#2563eb', borderRadius: [3, 3, 0, 0] },
+          itemStyle: { color: barGrad, borderRadius: [6, 6, 0, 0] },
           tooltip: { valueFormatter: (v) => fmtTokens(Number(v)) },
           markPoint:
             peakPoints.length > 0
@@ -689,6 +752,7 @@ export default function Dashboard({
                 name: '上周期Token',
                 type: 'line' as const,
                 smooth: true,
+                showSymbol: false,
                 data: prevAligned,
                 lineStyle: { type: 'dashed' as const, width: 2, color: '#94a3b8' },
                 itemStyle: { color: '#94a3b8' },
@@ -701,13 +765,15 @@ export default function Dashboard({
           type: 'line',
           yAxisIndex: 1,
           smooth: true,
+          showSymbol: false,
+          lineStyle: { width: 2.2 },
           data: points.map((p) => costNumber(p.cost_usd, cc)),
           itemStyle: { color: '#f59e0b' },
           tooltip: { valueFormatter: (v) => fmtCostNumber(Number(v), cc) },
         },
       ],
     }
-  }, [vd, isSingleDay, effectiveTrendMode, comparePrev, cc, chartTextColor, chartSplitColor])
+  }, [vd, isSingleDay, effectiveTrendMode, comparePrev, cc, isDark, chartTextColor, chartSplitColor])
 
   const handleTrendClick = useCallback(
     (params: unknown) => {
@@ -723,33 +789,36 @@ export default function Dashboard({
   // ── 2) Token 构成环形图 ──
   const compositionOption = useMemo<EChartsOption>(() => {
     const items = [
-      { name: '未缓存输入', value: metrics.uncached, itemStyle: { color: '#2563eb' } },
+      { name: '未缓存输入', value: metrics.uncached, itemStyle: { color: '#6366f1' } },
       { name: '缓存命中', value: metrics.cached, itemStyle: { color: '#10b981' } },
       { name: '输出', value: metrics.completion, itemStyle: { color: '#f59e0b' } },
     ].filter((x) => x.value > 0)
 
     return {
       tooltip: {
+        ...glassTooltip(isDark),
         trigger: 'item',
         formatter: (p: unknown) => {
           const item = p as { name?: string; value?: number; percent?: number }
-          return `${item.name ?? ''}<br/>${fmtTokens(item.value ?? 0)} (${item.percent ?? 0}%)`
+          return `<strong>${item.name ?? ''}</strong><br/>${fmtTokens(item.value ?? 0)} (${item.percent ?? 0}%)`
         },
       },
-      legend: { bottom: 0, textStyle: { color: chartTextColor, fontSize: 12 } },
+      legend: { bottom: 0, textStyle: { color: chartTextColor, fontSize: 12 }, itemWidth: 10, itemHeight: 10 },
       series: [
         {
           name: 'Token 构成',
           type: 'pie',
-          radius: ['48%', '72%'],
-          center: ['50%', '44%'],
+          radius: ['52%', '74%'],
+          center: ['50%', '43%'],
+          padAngle: 2,
+          itemStyle: { borderRadius: 5 },
           avoidLabelOverlap: true,
           label: { show: false },
           data: items,
         },
       ],
     }
-  }, [metrics, chartTextColor])
+  }, [metrics, isDark, chartTextColor])
 
   // ── 按维度取桶 ──
   const allSources = vd?.sources ?? []
@@ -808,6 +877,7 @@ export default function Dashboard({
     return {
       color: PALETTE,
       tooltip: {
+        ...glassTooltip(isDark),
         trigger: 'item',
         formatter: (p: unknown) => {
           const item = p as { name?: string; value?: number; percent?: number; data?: { rawKey?: string } }
@@ -821,7 +891,7 @@ export default function Dashboard({
               : distMetric === 'calls'
                 ? `${item.value ?? 0} 次`
                 : fmtTokens(item.value ?? 0)
-          return `${full}<br/>${formatted} (${item.percent ?? 0}%)`
+          return `<strong>${full}</strong><br/>${formatted} (${item.percent ?? 0}%)`
         },
       },
       legend: {
@@ -829,6 +899,8 @@ export default function Dashboard({
         orient: 'vertical',
         right: 4,
         top: 'middle',
+        itemWidth: 10,
+        itemHeight: 10,
         textStyle: { color: chartTextColor, fontSize: 12 },
         formatter: (name: string) => (name.length > 18 ? `${name.slice(0, 17)}…` : name),
       },
@@ -836,15 +908,17 @@ export default function Dashboard({
         {
           name: '多维占比',
           type: 'pie',
-          radius: ['46%', '72%'],
+          radius: ['50%', '74%'],
           center: ['33%', '50%'],
+          padAngle: 2,
+          itemStyle: { borderRadius: 5 },
           avoidLabelOverlap: true,
           label: { show: false },
           data: distPieData,
         },
       ],
     }
-  }, [distPieData, distDim, distMetric, cc, chartTextColor])
+  }, [distPieData, distDim, distMetric, cc, isDark, chartTextColor])
 
   const handleDistPieClick = useCallback(
     (params: unknown) => {
@@ -934,11 +1008,11 @@ export default function Dashboard({
         <div className="row" style={{ gap: 8 }}>
           <button
             className="btn primary"
-            style={{ padding: '5px 12px', fontSize: 12.5 }}
             onClick={() => setReportOpen(true)}
             title="一键生成周报/月报复盘卡片，支持导出高清 PNG 长图或 Markdown"
           >
-            📊 生成报告
+            <FileBarChart2 size={14} strokeWidth={2} />
+            生成报告
           </button>
           <button
             className={`channel-pill ${activeChannels.length > 0 ? 'on' : ''}`}
@@ -1022,7 +1096,10 @@ export default function Dashboard({
 
         {/* 来源标签栏 */}
         <div className="src-bar">
-          <span className="src-label">软件</span>
+          <span className="src-label">
+            <Filter size={12} strokeWidth={2} />
+            软件
+          </span>
           <button
             className={`src-chip ${source === '' ? 'active' : ''}`}
             onClick={() => setSource('')}
@@ -1060,24 +1137,29 @@ export default function Dashboard({
             {source && (
               <span className="filter-pill">
                 软件: {sourceLabel(source)}
-                <button onClick={() => setSource('')}>×</button>
+                <button onClick={() => setSource('')} aria-label="清除软件筛选">
+                  <X size={12} />
+                </button>
               </span>
             )}
             {modelFilter && (
               <span className="filter-pill">
                 模型: {modelFilter}
-                <button onClick={() => setModelFilter('')}>×</button>
+                <button onClick={() => setModelFilter('')} aria-label="清除模型筛选">
+                  <X size={12} />
+                </button>
               </span>
             )}
             {projectFilter && (
               <span className="filter-pill">
                 项目: {shortProjectName(projectFilter)}
-                <button onClick={() => setProjectFilter('')}>×</button>
+                <button onClick={() => setProjectFilter('')} aria-label="清除项目筛选">
+                  <X size={12} />
+                </button>
               </span>
             )}
             <button
-              className="btn"
-              style={{ padding: '2px 9px', fontSize: 12 }}
+              className="btn small"
               onClick={() => {
                 setSource('')
                 setModelFilter('')
@@ -1092,12 +1174,29 @@ export default function Dashboard({
 
       {error && (
         <div className="error-box">
-          加载失败: {error}
-          {vd && <span className="muted">（下方为上次成功加载的数据）</span>}
+          <AlertTriangle size={15} />
+          <span>
+            加载失败: {error}
+            {vd && <span className="muted">（下方为上次成功加载的数据）</span>}
+          </span>
         </div>
       )}
 
-      {!vd && !error && <p className="loading">加载分析数据中…</p>}
+      {!vd && !error && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <div className="hero-grid">
+            <div className="skeleton" style={{ height: 126 }} />
+            <div className="skeleton" style={{ height: 126 }} />
+            <div className="skeleton" style={{ height: 126 }} />
+            <div className="skeleton" style={{ height: 126 }} />
+          </div>
+          <div className="skeleton" style={{ height: 280 }} />
+          <div className="dash-analytics-grid">
+            <div className="skeleton" style={{ height: 260 }} />
+            <div className="skeleton" style={{ height: 260 }} />
+          </div>
+        </div>
+      )}
 
       {vd && view === 'overview' && (
         <>
@@ -1106,7 +1205,7 @@ export default function Dashboard({
             <div className="insight-strip">
               {smartInsights.map((ins, i) => (
                 <div key={i} className={`insight-item ${ins.kind}`}>
-                  <span className="insight-ico">{ins.icon}</span>
+                  <span className="insight-ico-badge">{ins.icon}</span>
                   <span>{ins.text}</span>
                 </div>
               ))}
@@ -1117,7 +1216,10 @@ export default function Dashboard({
           <div className="hero-grid">
             <div className="hero-card hero-main">
               <div className="kpi-card-top">
-                <div className="hero-label">{rangeLabel}总 Token</div>
+                <div className="hero-label">
+                  <Zap size={13} strokeWidth={2.2} style={{ color: 'var(--accent-fg)' }} />
+                  {rangeLabel}总 Token
+                </div>
                 <DeltaBadge value={metrics.tokenDelta} />
               </div>
               <div className="hero-value">{fmtTokens(o?.total_tokens)}</div>
@@ -1125,12 +1227,15 @@ export default function Dashboard({
                 输入 {fmtTokens(o?.prompt_tokens)} · 输出 {fmtTokens(o?.completion_tokens)}
                 {o && o.cached_tokens > 0 && ` · 缓存 ${fmtTokens(o.cached_tokens)}`}
               </div>
-              <Sparkline values={sparkData.tokens} color="#2563eb" />
+              <Sparkline values={sparkData.tokens} color="#6366f1" />
             </div>
 
             <div className="hero-card">
               <div className="kpi-card-top">
-                <div className="hero-label">{rangeLabel}估算费用</div>
+                <div className="hero-label">
+                  <Coins size={13} strokeWidth={2.2} style={{ color: '#f59e0b' }} />
+                  {rangeLabel}估算费用
+                </div>
                 <DeltaBadge value={metrics.costDelta} />
               </div>
               <div className="hero-value accent-value">{displayCost(o?.cost_usd, cc)}</div>
@@ -1146,7 +1251,10 @@ export default function Dashboard({
 
             <div className="hero-card">
               <div className="kpi-card-top">
-                <div className="hero-label">调用 / 上报次数</div>
+                <div className="hero-label">
+                  <Activity size={13} strokeWidth={2.2} style={{ color: '#a855f7' }} />
+                  调用 / 上报次数
+                </div>
                 <DeltaBadge value={metrics.callsDelta} />
               </div>
               <div className="hero-value">{o?.record_count ?? 0}</div>
@@ -1154,12 +1262,15 @@ export default function Dashboard({
                 覆盖 {o?.day_count ?? 0} 天
                 {metrics.avgPerCall !== null && ` · 均 ${fmtTokens(metrics.avgPerCall)}/次`}
               </div>
-              <Sparkline values={sparkData.calls} color="#8b5cf6" />
+              <Sparkline values={sparkData.calls} color="#a855f7" />
             </div>
 
             <div className="hero-card">
               <div className="kpi-card-top">
-                <div className="hero-label">缓存效率 & 省钱</div>
+                <div className="hero-label">
+                  <Sparkles size={13} strokeWidth={2.2} style={{ color: 'var(--ok)' }} />
+                  缓存效率 & 省钱
+                </div>
                 {metrics.cacheRate !== null && (
                   <span className="delta-badge down">{metrics.cacheRate.toFixed(1)}%</span>
                 )}
@@ -1253,13 +1364,16 @@ export default function Dashboard({
               )}
             </div>
           ) : (
-            <div className="panel" style={{ padding: '11px 16px' }}>
+            <div className="panel" style={{ padding: '12px 16px' }}>
               <div className="row" style={{ justifyContent: 'space-between' }}>
-                <span className="muted" style={{ fontSize: 13 }}>
-                  💡 本月累计费用 <strong>{displayCost(budgetSummary.monthCostUsd, cc)}</strong>
-                  （预计月底 {displayCost(budgetSummary.projectedMonthUsd, cc)}）。可设置日/月预算以开启水位预警。
+                <span className="muted" style={{ fontSize: 12.5, display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                  <Sparkles size={14} style={{ color: 'var(--accent-fg)' }} />
+                  <span>
+                    本月累计费用 <strong className="mono">{displayCost(budgetSummary.monthCostUsd, cc)}</strong>
+                    （预计月底 <strong className="mono">{displayCost(budgetSummary.projectedMonthUsd, cc)}</strong>）。可设置日/月预算以开启水位预警。
+                  </span>
                 </span>
-                <button className="btn" style={{ padding: '3px 10px', fontSize: 12 }} onClick={onOpenSettings}>
+                <button className="btn small" onClick={onOpenSettings}>
                   设置预算
                 </button>
               </div>
@@ -1324,12 +1438,9 @@ export default function Dashboard({
             <div className="panel">
               <div className="panel-head">
                 <h3>Token 结构与效率</h3>
-                <button
-                  className="btn"
-                  style={{ padding: '2px 9px', fontSize: 12 }}
-                  onClick={() => onChangeView?.('cost')}
-                >
-                  深度成本分析 →
+                <button className="btn small" onClick={() => onChangeView?.('cost')}>
+                  深度成本分析
+                  <ArrowRight size={13} />
                 </button>
               </div>
               {metrics.total === 0 ? (

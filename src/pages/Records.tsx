@@ -1,4 +1,15 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import {
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Inbox,
+  Pencil,
+  RotateCcw,
+  Search,
+  Trash2,
+  X,
+} from 'lucide-react'
 
 import {
   deleteRecord,
@@ -13,7 +24,6 @@ import { displayCost, fmtDate, fmtTokens, SOURCE_LABELS, sourceLabel } from '../
 
 const PAGE_SIZE = 25
 
-/** 行内编辑草稿(与 UsageRecord 展示形态解耦) */
 interface EditDraft {
   recorded_at?: string
   provider_code?: string | null
@@ -47,11 +57,15 @@ export default function Records() {
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [editingId, setEditingId] = useState<number | null>(null)
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null)
   const [draft, setDraft] = useState<EditDraft>({})
   const [costEdited, setCostEdited] = useState(false)
 
   const cc = useMemo(
-    () => ({ display: (settings.display_currency as 'CNY' | 'USD') || 'CNY', usdCnyRate: settings.usd_cny_rate }),
+    () => ({
+      display: (settings.display_currency as 'CNY' | 'USD') || 'CNY',
+      usdCnyRate: settings.usd_cny_rate,
+    }),
     [settings],
   )
 
@@ -80,19 +94,21 @@ export default function Records() {
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
 
   function applyFilter() {
+    setConfirmDeleteId(null)
     load(filter, 0)
   }
 
   function resetFilter() {
     const f = emptyFilter()
     setFilter(f)
+    setConfirmDeleteId(null)
     load(f, 0)
   }
 
-  async function handleDelete(id: number) {
-    if (!window.confirm('确认删除这条记录？此操作不可撤销。')) return
+  async function confirmDelete(id: number) {
     try {
       await deleteRecord(id)
+      setConfirmDeleteId(null)
       load(filter, page)
     } catch (e) {
       setError(String(e))
@@ -100,6 +116,7 @@ export default function Records() {
   }
 
   function startEdit(r: UsageRecord) {
+    setConfirmDeleteId(null)
     setEditingId(r.id)
     setCostEdited(false)
     setDraft({
@@ -120,7 +137,10 @@ export default function Records() {
   async function saveEdit() {
     if (editingId === null) return
     const manualCost =
-      costEdited && draft.cost_usd !== null && draft.cost_usd !== undefined && !Number.isNaN(draft.cost_usd)
+      costEdited &&
+      draft.cost_usd !== null &&
+      draft.cost_usd !== undefined &&
+      !Number.isNaN(draft.cost_usd)
     try {
       await updateRecord(editingId, {
         recorded_at: draft.recorded_at || undefined,
@@ -154,9 +174,14 @@ export default function Records() {
   return (
     <div className="page">
       <div className="page-header">
-        <h2>用量明细</h2>
-        <span className="muted">
-          共 {total} 条 · 第 {page + 1}/{totalPages} 页
+        <div className="workbench-title-group">
+          <h2>用量明细</h2>
+          <span className="muted" style={{ fontSize: 12.5 }}>
+            支持多条件组合筛选、行内校准编辑与安全删除
+          </span>
+        </div>
+        <span className="badge mono">
+          共 {total.toLocaleString('en-US')} 条 · 第 {page + 1} / {totalPages} 页
         </span>
       </div>
 
@@ -165,17 +190,20 @@ export default function Records() {
       <div className="filter-bar">
         <input
           type="date"
+          className="date-input-sm"
           value={filter.from ?? ''}
           onChange={(e) => setFilter({ ...filter, from: e.target.value })}
           title="开始日期"
         />
         <input
           type="date"
+          className="date-input-sm"
           value={filter.to ?? ''}
           onChange={(e) => setFilter({ ...filter, to: e.target.value })}
           title="结束日期"
         />
         <select
+          className="filter-select"
           value={filter.source ?? ''}
           onChange={(e) => setFilter({ ...filter, source: e.target.value || undefined })}
           title="采集来源"
@@ -188,53 +216,67 @@ export default function Records() {
           ))}
         </select>
         <input
-          placeholder="厂商(如 deepseek)"
+          placeholder="厂商 (如 deepseek)"
           value={filter.provider_code ?? ''}
           onChange={(e) => setFilter({ ...filter, provider_code: e.target.value })}
+          onKeyDown={(e) => e.key === 'Enter' && applyFilter()}
         />
         <input
-          placeholder="模型"
+          placeholder="模型名"
           value={filter.model_name ?? ''}
           onChange={(e) => setFilter({ ...filter, model_name: e.target.value })}
+          onKeyDown={(e) => e.key === 'Enter' && applyFilter()}
         />
         <input
-          placeholder="会话/请求关键词"
+          placeholder="会话 / 请求关键词"
           value={filter.session_keyword ?? ''}
           onChange={(e) => setFilter({ ...filter, session_keyword: e.target.value })}
+          onKeyDown={(e) => e.key === 'Enter' && applyFilter()}
         />
         <button className="btn primary" onClick={applyFilter}>
+          <Search size={13} />
           筛选
         </button>
         <button className="btn" onClick={resetFilter}>
+          <RotateCcw size={13} />
           重置
         </button>
       </div>
 
-      {loading && <p className="loading">加载中…</p>}
-
-      {!loading && (
+      {loading ? (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div className="skeleton" style={{ height: 42 }} />
+          <div className="skeleton" style={{ height: 42 }} />
+          <div className="skeleton" style={{ height: 42 }} />
+          <div className="skeleton" style={{ height: 42 }} />
+          <div className="skeleton" style={{ height: 42 }} />
+        </div>
+      ) : (
         <div className="table-wrap">
           <table className="data-table">
             <thead>
               <tr>
                 <th>时间</th>
-                <th>厂商/模型</th>
+                <th>厂商 / 模型</th>
                 <th>会话</th>
-                <th>输入</th>
-                <th>输出</th>
-                <th>缓存</th>
-                <th>总Token</th>
-                <th>费用</th>
+                <th className="num">输入</th>
+                <th className="num">输出</th>
+                <th className="num">缓存</th>
+                <th className="num">总 Token</th>
+                <th className="num">费用</th>
                 <th>来源</th>
-                <th>项目/标签</th>
-                <th>操作</th>
+                <th>项目 / 标签</th>
+                <th style={{ textAlign: 'right' }}>操作</th>
               </tr>
             </thead>
             <tbody>
               {rows.length === 0 && (
                 <tr>
-                  <td colSpan={11} className="muted center">
-                    暂无数据
+                  <td colSpan={11}>
+                    <div className="empty-state">
+                      <Inbox size={28} strokeWidth={1.6} />
+                      <div>当前筛选条件下暂无用量明细</div>
+                    </div>
                   </td>
                 </tr>
               )}
@@ -267,7 +309,10 @@ export default function Records() {
                         type="number"
                         defaultValue={r.prompt_tokens ?? ''}
                         onChange={(e) =>
-                          setDraft({ ...draft, prompt_tokens: e.target.value ? Number(e.target.value) : null })
+                          setDraft({
+                            ...draft,
+                            prompt_tokens: e.target.value ? Number(e.target.value) : null,
+                          })
                         }
                       />
                     </td>
@@ -288,7 +333,10 @@ export default function Records() {
                         type="number"
                         defaultValue={r.cached_tokens ?? ''}
                         onChange={(e) =>
-                          setDraft({ ...draft, cached_tokens: e.target.value ? Number(e.target.value) : null })
+                          setDraft({
+                            ...draft,
+                            cached_tokens: e.target.value ? Number(e.target.value) : null,
+                          })
                         }
                       />
                     </td>
@@ -300,11 +348,16 @@ export default function Records() {
                         defaultValue={r.cost_usd ?? ''}
                         onChange={(e) => {
                           setCostEdited(true)
-                          setDraft({ ...draft, cost_usd: e.target.value ? Number(e.target.value) : null })
+                          setDraft({
+                            ...draft,
+                            cost_usd: e.target.value ? Number(e.target.value) : null,
+                          })
                         }}
                       />
                     </td>
-                    <td>{sourceLabel(r.source)}</td>
+                    <td>
+                      <span className="tag">{sourceLabel(r.source)}</span>
+                    </td>
                     <td>
                       <input
                         placeholder="项目/标签,分隔"
@@ -320,35 +373,47 @@ export default function Records() {
                       />
                     </td>
                     <td className="ops">
-                      <button className="btn small" onClick={saveEdit}>
+                      <button className="btn small primary" onClick={saveEdit}>
+                        <Check size={12} />
                         保存
                       </button>
                       <button className="btn small" onClick={() => setEditingId(null)}>
+                        <X size={12} />
                         取消
                       </button>
                     </td>
                   </tr>
                 ) : (
                   <tr key={r.id}>
-                    <td>{fmtDate(r.recorded_at)}</td>
+                    <td className="mono muted" style={{ fontSize: 12 }}>
+                      {fmtDate(r.recorded_at)}
+                    </td>
                     <td>
                       {r.provider_code && (
                         <>
                           <span className="provider">{r.provider_code}</span>{' '}
                         </>
                       )}
-                      {r.model_name ?? '-'}
+                      <span>{r.model_name ?? '-'}</span>
                     </td>
-                    <td title={r.session_id ?? ''} className="ellipsis">
+                    <td title={r.session_id ?? ''} className="ellipsis mono muted" style={{ fontSize: 12 }}>
                       {r.session_id ?? (r.request_id ? `req:${r.request_id}` : '-')}
                     </td>
                     <td className="num">{fmtTokens(r.prompt_tokens)}</td>
                     <td className="num">{fmtTokens(r.completion_tokens)}</td>
-                    <td className="num">{fmtTokens(r.cached_tokens)}</td>
-                    <td className="num">{fmtTokens(r.total_tokens)}</td>
-                    <td className="num">{displayCost(r.cost_usd, cc)}</td>
+                    <td className="num" style={{ color: r.cached_tokens ? 'var(--ok)' : undefined }}>
+                      {fmtTokens(r.cached_tokens)}
+                    </td>
+                    <td className="num" style={{ fontWeight: 650 }}>
+                      {fmtTokens(r.total_tokens)}
+                    </td>
+                    <td className="num" style={{ fontWeight: 600 }}>
+                      {displayCost(r.cost_usd, cc)}
+                    </td>
                     <td>
-                      {sourceLabel(r.source)}
+                      <span className={`tag ${r.source === 'dsh' ? 'tag-project' : ''}`}>
+                        {sourceLabel(r.source)}
+                      </span>
                       {r.cost_source === 'computed' && <span className="tag">估算</span>}
                     </td>
                     <td>
@@ -360,12 +425,35 @@ export default function Records() {
                       ))}
                     </td>
                     <td className="ops">
-                      <button className="btn small" onClick={() => startEdit(r)}>
-                        编辑
-                      </button>
-                      <button className="btn small danger" onClick={() => handleDelete(r.id)}>
-                        删除
-                      </button>
+                      {confirmDeleteId === r.id ? (
+                        <>
+                          <button
+                            className="btn small danger"
+                            style={{ background: 'var(--error-bg)', fontWeight: 600 }}
+                            onClick={() => confirmDelete(r.id)}
+                          >
+                            确认删除
+                          </button>
+                          <button className="btn small" onClick={() => setConfirmDeleteId(null)}>
+                            取消
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <button className="btn small" onClick={() => startEdit(r)} title="编辑">
+                            <Pencil size={12} />
+                            编辑
+                          </button>
+                          <button
+                            className="btn small danger"
+                            onClick={() => setConfirmDeleteId(r.id)}
+                            title="删除"
+                          >
+                            <Trash2 size={12} />
+                            删除
+                          </button>
+                        </>
+                      )}
                     </td>
                   </tr>
                 ),
@@ -376,16 +464,23 @@ export default function Records() {
       )}
 
       <div className="pager">
-        <button className="btn small" disabled={page === 0} onClick={() => load(filter, page - 1)}>
-          ← 上一页
-        </button>
-        <button
-          className="btn small"
-          disabled={page + 1 >= totalPages}
-          onClick={() => load(filter, page + 1)}
-        >
-          下一页 →
-        </button>
+        <span className="muted" style={{ fontSize: 12 }}>
+          每页显示 {PAGE_SIZE} 条记录
+        </span>
+        <div className="row" style={{ gap: 8 }}>
+          <button className="btn small" disabled={page === 0} onClick={() => load(filter, page - 1)}>
+            <ChevronLeft size={14} />
+            上一页
+          </button>
+          <button
+            className="btn small"
+            disabled={page + 1 >= totalPages}
+            onClick={() => load(filter, page + 1)}
+          >
+            下一页
+            <ChevronRight size={14} />
+          </button>
+        </div>
       </div>
     </div>
   )
