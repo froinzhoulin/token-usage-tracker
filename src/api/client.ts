@@ -263,6 +263,7 @@ export interface ZcodeWatcherInfo {
 export interface DoubaoWatcherInfo {
   doubao_home: string
   desktop_detected: boolean
+  agent_sessions: number
   started: boolean
   mode: string
   error: string | null
@@ -272,8 +273,55 @@ export const doubaoStatus = (): Promise<DoubaoWatcherInfo> =>
   call('doubao_status', {}, () => ({
     doubao_home: '',
     desktop_detected: false,
+    agent_sessions: 0,
     started: false,
     mode: 'none',
+    error: 'Browser preview: Tauri backend not connected',
+  }))
+
+export interface AntigravityWatcherInfo {
+  home: string
+  transcript_count: number
+  started: boolean
+  error: string | null
+}
+
+export interface IdeWatcherInfo {
+  home: string
+  db_path: string
+  started: boolean
+  error: string | null
+}
+
+export const antigravityStatus = (): Promise<AntigravityWatcherInfo> =>
+  call('antigravity_status', {}, () => ({
+    home: '',
+    transcript_count: 0,
+    started: false,
+    error: 'Browser preview: Tauri backend not connected',
+  }))
+
+export const qoderStatus = (): Promise<IdeWatcherInfo> =>
+  call('qoder_status', {}, () => ({
+    home: '',
+    db_path: '',
+    started: false,
+    error: 'Browser preview: Tauri backend not connected',
+  }))
+
+export const traeStatus = (): Promise<IdeWatcherInfo> =>
+  call('trae_status', {}, () => ({
+    home: '',
+    db_path: '',
+    started: false,
+    error: 'Browser preview: Tauri backend not connected',
+  }))
+
+export const cursorStatus = (): Promise<IdeWatcherInfo> =>
+  call('cursor_status', {}, () => ({
+    home: '',
+    db_path: '',
+    started: false,
     error: 'Browser preview: Tauri backend not connected',
   }))
 

@@ -1,3 +1,4 @@
+pub mod antigravity_watcher;
 pub mod claude_code_watcher;
 pub mod codex_watcher;
 pub mod collector;
@@ -7,6 +8,7 @@ pub mod domain;
 pub mod doubao_watcher;
 pub mod dsh_watcher;
 pub mod hermes_watcher;
+pub mod ide_watchers;
 pub mod mimo_watcher;
 pub mod proxy;
 pub mod watcher_support;
@@ -272,7 +274,7 @@ pub fn run() {
                 app.manage(ZcodeWatcherState { stop, start_error });
             }
 
-            // 启动豆包本机检测(支持明文 JSONL 自动检测 + 桌面端状态探测 + 火山方舟透明代理专用通道)。
+            // 启动豆包本机检测(支持 Agent 轨迹自动检测 + 明文 JSONL + 火山方舟透明代理专用通道)。
             {
                 let stop = Arc::new(AtomicBool::new(false));
                 let conn = db.shared();
@@ -285,6 +287,56 @@ pub fn run() {
                     Err(e) => Some(e),
                 };
                 app.manage(DoubaoWatcherState { stop, start_error });
+            }
+
+            // 启动 Antigravity 本机用量自动检测(读取 ~/.gemini/antigravity/brain/*/logs/transcript.jsonl)。
+            {
+                let stop = Arc::new(AtomicBool::new(false));
+                let conn = db.shared();
+                let start_error = match antigravity_watcher::start_watcher(
+                    conn,
+                    antigravity_watcher::DEFAULT_POLL_MS,
+                    Arc::clone(&stop),
+                ) {
+                    Ok(()) => None,
+                    Err(e) => Some(e),
+                };
+                app.manage(AntigravityWatcherState { stop, start_error });
+            }
+
+            // 启动 Qoder / Trae / Cursor 本机用量自动检测(只读 SQLite + JSONL)。
+            {
+                let stop = Arc::new(AtomicBool::new(false));
+                let start_error = ide_watchers::start_watcher(
+                    ide_watchers::IdeKind::Qoder,
+                    db.shared(),
+                    ide_watchers::DEFAULT_POLL_MS,
+                    Arc::clone(&stop),
+                )
+                .err();
+                app.manage(QoderWatcherState { stop, start_error });
+            }
+            {
+                let stop = Arc::new(AtomicBool::new(false));
+                let start_error = ide_watchers::start_watcher(
+                    ide_watchers::IdeKind::Trae,
+                    db.shared(),
+                    ide_watchers::DEFAULT_POLL_MS,
+                    Arc::clone(&stop),
+                )
+                .err();
+                app.manage(TraeWatcherState { stop, start_error });
+            }
+            {
+                let stop = Arc::new(AtomicBool::new(false));
+                let start_error = ide_watchers::start_watcher(
+                    ide_watchers::IdeKind::Cursor,
+                    db.shared(),
+                    ide_watchers::DEFAULT_POLL_MS,
+                    Arc::clone(&stop),
+                )
+                .err();
+                app.manage(CursorWatcherState { stop, start_error });
             }
 
             app.manage(db);
@@ -322,6 +374,10 @@ pub fn run() {
             commands::mimo::mimo_status,
             commands::zcode::zcode_status,
             commands::doubao::doubao_status,
+            commands::antigravity::antigravity_status,
+            commands::ide::qoder_status,
+            commands::ide::trae_status,
+            commands::ide::cursor_status,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -439,6 +495,54 @@ pub struct DoubaoWatcherState {
 }
 
 impl Drop for DoubaoWatcherState {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Antigravity watcher 运行状态(managed state)
+pub struct AntigravityWatcherState {
+    pub stop: Arc<AtomicBool>,
+    pub start_error: Option<String>,
+}
+
+impl Drop for AntigravityWatcherState {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Qoder watcher 运行状态(managed state)
+pub struct QoderWatcherState {
+    pub stop: Arc<AtomicBool>,
+    pub start_error: Option<String>,
+}
+
+impl Drop for QoderWatcherState {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Trae watcher 运行状态(managed state)
+pub struct TraeWatcherState {
+    pub stop: Arc<AtomicBool>,
+    pub start_error: Option<String>,
+}
+
+impl Drop for TraeWatcherState {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Cursor watcher 运行状态(managed state)
+pub struct CursorWatcherState {
+    pub stop: Arc<AtomicBool>,
+    pub start_error: Option<String>,
+}
+
+impl Drop for CursorWatcherState {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
     }

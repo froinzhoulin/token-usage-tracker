@@ -113,8 +113,9 @@ resp = client.chat.completions.create(
 )
 print(resp.choices[0].message.content)`}</pre>
         <p className="muted" style={{ marginTop: 8 }}>
-          注：豆包普通桌面客户端（<code>%LOCALAPPDATA%\Doubao</code>）的本地会话库已加密且不含按次计费 Token，
-          无法直读；若存在本地明文 JSONL 用量日志（如 <code>~/Doubao/sessions/*.jsonl</code>）也会被自动增量采集。
+          注：本工具已自动零配置检测<strong>豆包桌面端 Agent / 编程模式</strong>轨迹（
+          <code>%LOCALAPPDATA%\Doubao\User Data\Default\.doubao\agent_mode\workspace\.sessions\**\trajectory.jsonl</code>
+          ，按每轮增量正文与图片占位估算 Token 并回填 <code>coding/snapshot</code> 时间戳）；普通聊天库（<code>im.db</code>）已加密不读取。
         </p>
       </div>
 

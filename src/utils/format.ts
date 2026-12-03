@@ -84,6 +84,10 @@ export const SOURCE_LABELS: Record<string, string> = {
   mimo: 'MiMo Code',
   zcode: 'ZCode',
   doubao: '豆包',
+  antigravity: 'Antigravity',
+  qoder: 'Qoder',
+  trae: 'Trae',
+  cursor: 'Cursor',
   proxy: '本地代理',
   collector: 'HTTP 上报',
   manual: '手动录入',
@@ -101,6 +105,10 @@ export const SOURCE_SHORT: Record<string, string> = {
   mimo: 'MiMo',
   zcode: 'ZCode',
   doubao: '豆包',
+  antigravity: 'Antigravity',
+  qoder: 'Qoder',
+  trae: 'Trae',
+  cursor: 'Cursor',
   collector: '检测',
 }
 

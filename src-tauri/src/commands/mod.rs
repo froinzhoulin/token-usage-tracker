@@ -1,3 +1,4 @@
+pub mod antigravity;
 pub mod claude_code;
 pub mod codex;
 pub mod collector_status;
@@ -5,6 +6,7 @@ pub mod doubao;
 pub mod export;
 pub mod health;
 pub mod hermes;
+pub mod ide;
 pub mod import_;
 pub mod mimo;
 pub mod price;

@@ -2,9 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { EChartsOption } from 'echarts'
 
 import {
+  antigravityStatus,
   claudeCodeStatus,
   codexStatus,
   collectorStatus,
+  cursorStatus,
   doubaoStatus,
   getDailyTrend,
   getDashboard,
@@ -13,8 +15,11 @@ import {
   hermesStatus,
   listRecords,
   mimoStatus,
+  qoderStatus,
+  traeStatus,
   workbuddyStatus,
   zcodeStatus,
+  type AntigravityWatcherInfo,
   type ClaudeCodeWatcherInfo,
   type CodexWatcherInfo,
   type CollectorStatusInfo,
@@ -23,6 +28,7 @@ import {
   type DoubaoWatcherInfo,
   type HermesWatcherInfo,
   type HourTrendPoint,
+  type IdeWatcherInfo,
   type MimoWatcherInfo,
   type RecordFilter,
   type TrendPoint,
@@ -89,6 +95,10 @@ interface ViewData {
   miStatus: MimoWatcherInfo | null
   zcStatus: ZcodeWatcherInfo | null
   dbStatus: DoubaoWatcherInfo | null
+  agStatus: AntigravityWatcherInfo | null
+  qdStatus: IdeWatcherInfo | null
+  trStatus: IdeWatcherInfo | null
+  cuStatus: IdeWatcherInfo | null
   /** 各来源(软件)用量; 后端忽略 source 自身筛选, 便于标签栏始终显示各家对比 */
   sources: DistBucket[]
 }
@@ -144,7 +154,7 @@ export default function Dashboard() {
     // "最近检测到" 是活动流: 只按来源过滤, 不受日期范围限制(保留原行为)
     const recentFilter: RecordFilter = sourceRef.current ? { source: sourceRef.current } : {}
     try {
-      const [dash, dailyAll, hourly, rc, st, ccSt, cxSt, wbSt, hmSt, miSt, zcSt, dbSt] =
+      const [dash, dailyAll, hourly, rc, st, ccSt, cxSt, wbSt, hmSt, miSt, zcSt, dbSt, agSt, qdSt, trSt, cuSt] =
         await Promise.all([
           getDashboard(f),
           getDailyTrend(recentFilter),
@@ -158,6 +168,10 @@ export default function Dashboard() {
           mimoStatus(),
           zcodeStatus(),
           doubaoStatus(),
+          antigravityStatus(),
+          qoderStatus(),
+          traeStatus(),
+          cursorStatus(),
         ])
       setVd({
         dash,
@@ -172,6 +186,10 @@ export default function Dashboard() {
         miStatus: miSt,
         zcStatus: zcSt,
         dbStatus: dbSt,
+        agStatus: agSt,
+        qdStatus: qdSt,
+        trStatus: trSt,
+        cuStatus: cuSt,
         sources: dash.by_source ?? [],
       })
       setError(null)
@@ -570,8 +588,13 @@ export default function Dashboard() {
   const hmReady = !!(vd?.hmStatus?.started && !vd?.hmStatus?.error)
   const miReady = !!(vd?.miStatus?.started && !vd?.miStatus?.error)
   const zcReady = !!(vd?.zcStatus?.started && !vd?.zcStatus?.error)
+  const dbAgentReady = !!(vd?.dbStatus?.started && vd?.dbStatus?.mode === 'agent' && !vd?.dbStatus?.error)
   const dbLocalReady = !!(vd?.dbStatus?.started && vd?.dbStatus?.mode === 'local' && !vd?.dbStatus?.error)
   const dbProxyReady = !!(monitoring && vd?.dbStatus?.started && !vd?.dbStatus?.error)
+  const agReady = !!(vd?.agStatus?.started && !vd?.agStatus?.error)
+  const qdReady = !!(vd?.qdStatus?.started && !vd?.qdStatus?.error)
+  const trReady = !!(vd?.trStatus?.started && !vd?.trStatus?.error)
+  const cuReady = !!(vd?.cuStatus?.started && !vd?.cuStatus?.error)
   const activeChannels = [
     monitoring ? 'DSH' : null,
     vd?.ccStatus?.started ? 'Claude Code' : null,
@@ -580,7 +603,11 @@ export default function Dashboard() {
     hmReady ? 'Hermes Agent' : null,
     miReady ? 'MiMo Code' : null,
     zcReady ? 'ZCode' : null,
-    dbLocalReady ? '豆包' : null,
+    dbAgentReady || dbLocalReady ? '豆包' : null,
+    agReady ? 'Antigravity' : null,
+    qdReady ? 'Qoder' : null,
+    trReady ? 'Trae' : null,
+    cuReady ? 'Cursor' : null,
   ].filter((x): x is string => x !== null)
 
   return (
@@ -588,18 +615,51 @@ export default function Dashboard() {
       {/* ── 检测状态横幅 ── */}
       <div className={`monitor-bar ${activeChannels.length > 0 ? 'on' : 'off'}`}>
         <span className="dot" />
-        <strong>
-          {activeChannels.length
-            ? `${activeChannels.join(' + ')} 自动检测中`
-            : '检测服务未运行'}
-        </strong>
-        <span className="muted">
-          {lastUpdated && `每 ${POLL_MS / 1000}s 自动刷新 · 更新于 ${fmtClock(lastUpdated)}`}
-        </span>
-        {!monitoring && vd?.status?.error && (
-          <span className="warn-text">（本地代理/上报未启动：{vd.status.error}）</span>
-        )}
-        {vd && <span className="spacer" />}
+        <div className="monitor-hover-wrap" tabIndex={0}>
+          <div className="monitor-summary">
+            <strong className="monitor-channels">
+              {activeChannels.length
+                ? `${activeChannels.join(' + ')} 自动检测中`
+                : '检测服务未运行'}
+            </strong>
+            {lastUpdated && (
+              <span className="monitor-refresh">
+                {POLL_MS / 1000}s 刷新 · {fmtClock(lastUpdated)}
+              </span>
+            )}
+            {!monitoring && vd?.status?.error && (
+              <span className="monitor-warn-pill">⚠ 本地代理未启动</span>
+            )}
+          </div>
+          <div className="monitor-popover" role="tooltip">
+            <div className="monitor-popover-head">
+              <strong>
+                {activeChannels.length
+                  ? `自动检测中（${activeChannels.length} 个通道）`
+                  : '检测服务未运行'}
+              </strong>
+              {lastUpdated && (
+                <span className="muted">
+                  每 {POLL_MS / 1000}s 自动刷新 · 更新于 {fmtClock(lastUpdated)}
+                </span>
+              )}
+            </div>
+            {activeChannels.length > 0 && (
+              <div className="monitor-popover-chips">
+                {activeChannels.map((ch) => (
+                  <span key={ch} className="monitor-popover-chip">
+                    {ch}
+                  </span>
+                ))}
+              </div>
+            )}
+            {!monitoring && vd?.status?.error && (
+              <div className="monitor-popover-warn">
+                本地代理/上报未启动：{vd.status.error}
+              </div>
+            )}
+          </div>
+        </div>
         <div className="seg">
           {RANGES.map((r) => (
             <button
@@ -1032,9 +1092,17 @@ export default function Dashboard() {
                 <>未启动{vd.zcStatus?.error ? ` · ${vd.zcStatus.error}` : ''}</>
               )}
             </p>
-            <p className={dbLocalReady || dbProxyReady ? 'ok-text' : 'warn-text'}>
-              {dbLocalReady || dbProxyReady ? '✓' : '⚠'} <strong>豆包 (Doubao / 火山方舟)</strong>{' '}
-              {dbLocalReady ? (
+            <p className={dbAgentReady || dbLocalReady || dbProxyReady ? 'ok-text' : 'warn-text'}>
+              {dbAgentReady || dbLocalReady || dbProxyReady ? '✓' : '⚠'} <strong>豆包 (Doubao / 火山方舟)</strong>{' '}
+              {dbAgentReady ? (
+                <>
+                  运行中 · <code>{vd.dbStatus?.doubao_home}</code>
+                  <span className="muted">
+                    （已发现 {vd.dbStatus?.agent_sessions ?? 0} 个 Agent 编程会话轨迹，增量正文估算 + 火山方舟代理{' '}
+                    {vd.status?.base_url ?? 'http://127.0.0.1:8765'}/doubao）
+                  </span>
+                </>
+              ) : dbLocalReady ? (
                 <>
                   运行中 · <code>{vd.dbStatus?.doubao_home}</code>
                   <span className="muted">（本地 JSONL + 火山方舟代理 {vd.status?.base_url ?? 'http://127.0.0.1:8765'}/doubao）</span>
@@ -1044,12 +1112,56 @@ export default function Dashboard() {
                   代理就绪 · <code>{vd.status?.base_url ?? 'http://127.0.0.1:8765'}/doubao</code>
                   <span className="muted">
                     {vd.dbStatus?.desktop_detected
-                      ? '（已检测到豆包桌面端，其本地会话库已加密；火山方舟 API 请使用上方代理地址）'
+                      ? '（已检测到豆包桌面端，普通聊天库已加密；使用 Agent 编程模式或火山方舟代理会自动入账）'
                       : '（把火山方舟 base_url 指向该地址即可自动统计）'}
                   </span>
                 </>
               ) : (
                 <>未就绪{vd.dbStatus?.error ? ` · ${vd.dbStatus.error}` : ''}</>
+              )}
+            </p>
+            <p className={agReady ? 'ok-text' : 'warn-text'}>
+              {agReady ? '✓' : '✗'} <strong>Antigravity</strong>{' '}
+              {agReady ? (
+                <>
+                  运行中 · <code>{vd.agStatus?.home}\brain</code>
+                  <span className="muted">（已发现 {vd.agStatus?.transcript_count ?? 0} 个会话 transcript.jsonl）</span>
+                </>
+              ) : (
+                <>未启动{vd.agStatus?.error ? ` · ${vd.agStatus.error}` : ''}</>
+              )}
+            </p>
+            <p className={qdReady ? 'ok-text' : 'warn-text'}>
+              {qdReady ? '✓' : '✗'} <strong>Qoder</strong>{' '}
+              {qdReady ? (
+                <>
+                  运行中 · <code>{vd.qdStatus?.db_path || vd.qdStatus?.home}</code>
+                </>
+              ) : (
+                <>未启动{vd.qdStatus?.error ? ` · ${vd.qdStatus.error}` : ''}</>
+              )}
+            </p>
+            <p className={trReady ? 'ok-text' : 'warn-text'}>
+              {trReady ? '✓' : '✗'} <strong>Trae</strong>{' '}
+              {trReady ? (
+                <>
+                  已检测到安装 · <code>{vd.trStatus?.db_path || vd.trStatus?.home}</code>
+                  <span className="muted">
+                    （Trae 本地 ai-agent 数据库与日志已加密不含明文 Token；自定义模型可填代理 {vd.status?.base_url ?? 'http://127.0.0.1:8765'}）
+                  </span>
+                </>
+              ) : (
+                <>未启动{vd.trStatus?.error ? ` · ${vd.trStatus.error}` : ''}</>
+              )}
+            </p>
+            <p className={cuReady ? 'ok-text' : 'warn-text'}>
+              {cuReady ? '✓' : '✗'} <strong>Cursor</strong>{' '}
+              {cuReady ? (
+                <>
+                  运行中 · <code>{vd.cuStatus?.db_path || vd.cuStatus?.home}</code>
+                </>
+              ) : (
+                <>未启动{vd.cuStatus?.error ? ` · ${vd.cuStatus.error}` : ''}</>
               )}
             </p>
           </div>

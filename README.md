@@ -1,7 +1,7 @@
 # Token Usage Tracker
 
 > 本地运行的 LLM Token 用量统计与分析桌面工具。
-> 自动检测 DeepSeek Harness / Claude Code / Codex / WorkBuddy / Hermes Agent / MiMo Code / ZCode / 豆包（火山方舟）用量 · 本地透明代理采集 · 数据 100% 存本机，不上传任何东西。
+> 自动检测 DeepSeek Harness / Claude Code / Codex / WorkBuddy / Hermes Agent / MiMo Code / ZCode / 豆包（Agent 编程模式 & 火山方舟）/ Antigravity / Qoder / Cursor / Trae 用量 · 本地透明代理采集 · 数据 100% 存本机，不上传任何东西。
 
 ![Tauri 2](https://img.shields.io/badge/Tauri-2.x-24C8D8?logo=tauri&logoColor=white)
 ![React 18](https://img.shields.io/badge/React-18-61DAFB?logo=react&logoColor=black)
@@ -13,7 +13,7 @@ LLM 用量分散在多次会话、多个客户端里，说不清**花了多少�
 
 ## 功能特性
 
-**数据采集（十条通道，可叠加使用）**
+**数据采集（十四条通道，可叠加使用）**
 
 - 🔍 **DSH 自动检测**（零配置）：应用启动后自动读取 DeepSeek Harness 的会话用量快照，每 3 秒增量入库，模型/厂商/会话/缓存自动识别，重启不重复计数
 - 🤖 **Claude Code 自动检测**（零配置）：增量读取 `~/.claude/projects/**/*.jsonl` 中 assistant 行的 `usage`，按 `message.id` 去重，每 3 秒轮询，重启不重复计数
@@ -22,7 +22,11 @@ LLM 用量分散在多次会话、多个客户端里，说不清**花了多少�
 - ☤ **Hermes Agent 自动检测**（零配置）：直接读取 Hermes 的 SQLite 库（`%LOCALAPPDATA%\hermes\state.db`，含 `profiles/*`），按会话/模型/厂商的累计计数**取增量**入库，重启不重复计数，应用未运行期间的用量下次扫描补齐
 - 🧠 **MiMo Code 自动检测**（零配置）：读取 `~/.local/share/mimocode/mimocode.db`（桌面版兼容 `%APPDATA%\Xiaomi MiMo\mimocode\mimocode.db`）中 assistant 消息的 `tokens`，按 `message.id` 去重，模型/厂商/推理/缓存自动识别
 - 🧠 **ZCode 自动检测**（零配置）：读取 `~/.zcode/cli/db/db.sqlite` 的 `model_usage` 表，逐次调用入库（含重试），模型/缓存/推理自动识别；旧版本无该表时回退 `turn_usage`
-- 🫘 **豆包 / 火山方舟（Doubao）接入**：提供免改全局上游的专用透明代理地址 `http://127.0.0.1:8765/doubao`（自动转发至 `https://ark.cn-beijing.volces.com/api/v3`，兼容 `/chat/completions` 与 `/responses` 及缓存字段），并自动增量检测本地明文 JSONL 用量日志
+- 🫘 **豆包 / 火山方舟（Doubao）接入**：零配置自动扫描豆包桌面端 Agent 编程模式轨迹（`trajectory.jsonl` + `coding/snapshot` 历史时间戳回填），并提供免改全局上游的火山方舟专用透明代理 `http://127.0.0.1:8765/doubao` 及本地明文 JSONL 检测
+- 🚀 **Antigravity 自动检测**（零配置）：增量读取 `~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl` 中的精确 `input_tokens` / `cache_read_tokens` / `output_tokens` 与模型名，按 `(conversation_id, step_index)` 去重
+- 💻 **Qoder / Qoder CN 自动检测**（零配置）：增量读取 `~/.qoder-cn/projects/**/*.jsonl`（官方非 0 Token 直接入库，`auto` 模式按正文估算并记录 `credits` 与上下文占比），同时兼容只读扫描 `main.sqlite` 与 `local.db`（`chat_message.token_info`）
+- ⚡ **Cursor 自动检测**（零配置）：只读扫描 `%APPDATA%\Cursor\User\globalStorage\state.vscdb` 的 `cursorDiskKV`（`bubbleId:*` / `bubble:*`）及 `~/.cursor/projects/**/*.jsonl`
+- 🧩 **Trae / Trae CN 探测与代理接入**：自动探测 `%APPDATA%\Trae CN` / `Trae` 安装与 `state.vscdb`（含 `workspaceStorage`）；其内置 `ai-agent` 库已加密，自定义模型（BYOK）可通过本地透明代理精确采集
 - 🔁 **本地透明代理**：把任意 OpenAI 兼容客户端的 `base_url` 改成本机地址即可，自动转发 + 自动解析（流式/非流式）响应里的 usage，按上游域名与模型名智能归因厂商；API Key 只透传、不读取、不落盘
 - 📮 **HTTP 上报端点**：`POST /api/v1/usage`，供脚本/程序随时上报；另有手动表单录入兜底
 - ✅ 按 `request_id` 去重，同一调用永远不会被统计两次
@@ -144,9 +148,13 @@ LLM 用量分散在多次会话、多个客户端里，说不清**花了多少�
 
 ### 8) 豆包 / 火山方舟（Doubao）接入
 
-支持两种方式：
+支持三种方式（可叠加）：
 
-1. **火山方舟 API 专用透明代理（推荐，无需修改全局默认上游）**：把调用豆包 / 火山方舟的 `base_url` 改成 `http://127.0.0.1:8765/doubao`，API Key 与模型名（如 `doubao-seed-2-0-pro`、`doubao-seed-1-6` 或推理接入点 `ep-xxxx`）保持不变：
+1. **豆包桌面端 Agent / 编程模式自动检测（零配置）**：自动增量扫描 `%LOCALAPPDATA%\Doubao\User Data\<Profile>\.doubao\agent_mode\workspace\.sessions\<conv>\agents\<agent>\system\trajectory.jsonl`。
+   - 豆包 Agent 轨迹文件包含完整的 `user` / `tool` / `assistant`（含 `tool_calls`、`image_link_list`）明文，但不含官方 API `usage` 字段，检测器按中英混排每轮增量正文与图片占位估算 Token（模型记为 `doubao-agent`，备注标注为轨迹估算）
+   - 首次补录历史会话时自动读取 `User Data/coding/snapshot` 的 `startedAtMs` / `endedAtMs` 回填真实时间戳，按 `(session_id, agent_id, line_no)` 去重，重启不重复计数
+
+2. **火山方舟 API 专用透明代理（精确记录官方 usage，无需修改全局默认上游）**：把调用豆包 / 火山方舟的 `base_url` 改成 `http://127.0.0.1:8765/doubao`，API Key 与模型名（如 `doubao-seed-2-0-pro`、`doubao-seed-1-6` 或推理接入点 `ep-xxxx`）保持不变：
 
 ```python
 client = OpenAI(
@@ -159,11 +167,31 @@ client = OpenAI(
 - 兼容 Chat Completions 与 Responses API，自动提取缓存命中 Token 并归类到「豆包」来源（内置 8 款豆包系列模型单价）
 - 也可在「设置 → 透明代理上游」一键点击 `豆包 (火山方舟)` 预设
 
-2. **本地明文 JSONL 自动检测**：若在 `DOUBAO_HOME` / `%LOCALAPPDATA%\Doubao` / `~/Doubao` 的 `sessions/` 或 `usage/` 下存在明文 `.jsonl` 用量日志，每 3 秒自动增量入库。
+3. **本地明文 JSONL 自动检测**：若在 `DOUBAO_HOME` / `%LOCALAPPDATA%\Doubao` / `~/Doubao` 的 `sessions/`、`usage/` 或 `logs/` 下存在含 `usage` 字段的 `.jsonl`，每 3 秒自动增量入库。
 
-> 注：豆包普通桌面客户端（`%LOCALAPPDATA%\Doubao\User Data\sdk_storage\*\im.db`）的本地会话库为加密数据库，且不含按次计费 Token，因此仅展示桌面端探测状态，不做解密读取。
+> 注：豆包普通桌面聊天库（`%LOCALAPPDATA%\Doubao\User Data\sdk_storage\*\im.db`）为加密数据库，不做解密读取。
 
-### 9) 本地透明代理
+### 9) Antigravity 自动检测（零配置）
+
+本机存在 `~/.gemini/antigravity/brain` 时自动开始（可用 `ANTIGRAVITY_HOME` 覆盖）：
+
+- 增量读取 `~/.gemini/antigravity/brain/<conversation_id>/.system_generated/logs/transcript.jsonl`
+- **口径**：`input_tokens` 为未命中缓存输入、`cache_read_tokens` 为缓存命中输入，入库口径为 `prompt = input_tokens + cache_read_tokens`、`cached = cache_read_tokens`、`completion = output_tokens`
+- 按 `antigravity|<conversation_id>|<step_index>` 去重，重启不重复计数，按模型名自动归因厂商（如 `gemini*` → `google`）
+
+### 10) Qoder / Qoder CN 自动检测（零配置）
+
+支持三种本地来源（自动探测）：
+
+- **会话 JSONL**（实测确认）：`~/.qoder-cn/projects/**/*.jsonl`（及 `~/.qoder/projects/**/*.jsonl`）。官方 `message.usage` 非 0 时直接取精确 Token；Qoder `auto` 模式官方将 Token 置 0 但记录了 `credits` 与 `context_usage_ratio`，检测器会自动按明文对话正文估算输入/输出 Token 并在备注保留 `credits` 与上下文占比，按 `usage.request_id` 去重
+- **SQLite 数据库**：只读扫描 `%APPDATA%\com.qodercn.app.stable\main.sqlite`（`chat_session_messages` / `chat_session_context_usage`）及 Qoder IDE 的 `local.db`（`chat_message.token_info`）
+
+### 11) Cursor / Trae 自动检测
+
+- **Cursor**：只读扫描 `%APPDATA%\Cursor\User\globalStorage\state.vscdb` 中 `cursorDiskKV` 表的 `bubbleId:*` / `bubble:*` 助手回复（提取 `tokenCount.inputTokens` / `outputTokens` 与 `modelInfo.modelName`）及 `~/.cursor/projects/**/*.jsonl`。注：Cursor 本地 `tokenCount` 属异步 best-effort 写入，部分调用本地可能为 0，精确账单以 `cursor.com/settings` 为准
+- **Trae / Trae CN**：自动探测 `%APPDATA%\Trae CN` / `Trae` 及其 `state.vscdb`（含 `workspaceStorage`）。注：实机确认 Trae CN 的 `ModularData\ai-agent\database.db` 与 `ai_agent-*.alaudalog` 均已加密、不含明文 Token，若在 Trae 中使用自定义模型（BYOK），可将 Base URL 指向本地透明代理 `http://127.0.0.1:8765` 或 `http://127.0.0.1:8765/doubao` 精确采集
+
+### 12) 本地透明代理
 
 在你的程序里只改一行 API 地址（模型名和 Key 保持不变）：
 
@@ -177,7 +205,7 @@ client = OpenAI(
 - 流式请求自动注入 `stream_options.include_usage=true`，打字机体验不受影响
 - 上游地址可在设置页一键切换预设（DeepSeek / 豆包·火山方舟 / Kimi / 智谱 GLM 等任何 OpenAI 兼容服务），保存后立即生效
 
-### 10) HTTP 上报端点
+### 13) HTTP 上报端点
 
 ```bash
 curl -X POST http://127.0.0.1:8765/api/v1/usage \
@@ -212,12 +240,15 @@ npm run tauri build    # 产出安装包
 
 ```bash
 cd src-tauri
-cargo test --lib                                                        # 71 项单元测试（另 6 项手动真实数据测试）
+cargo test --lib                                                        # 79 项单元测试（另 9 项手动真实数据测试）
 cargo test --lib scan_real_codex_home -- --ignored --nocapture           # 用真实 ~/.codex 数据端到端核对(临时库, 不碰应用库)
 cargo test --lib scan_real_workbuddy_home -- --ignored --nocapture       # 同上, 针对 ~/.workbuddy
 cargo test --lib scan_real_hermes_home -- --ignored --nocapture          # 同上, 针对 Hermes state.db(主库 + profiles)
 cargo test --lib scan_real_mimo_home -- --ignored --nocapture            # 同上, 针对 MiMo mimocode.db
 cargo test --lib scan_real_zcode_home -- --ignored --nocapture           # 同上, 针对 ZCode model_usage/turn_usage
+cargo test --lib scan_real_doubao_home -- --ignored --nocapture          # 同上, 针对豆包 Agent 模式 trajectory.jsonl
+cargo test --lib scan_real_antigravity_home -- --ignored --nocapture     # 同上, 针对 Antigravity transcript.jsonl
+cargo test --lib scan_real_qoder_home -- --ignored --nocapture           # 同上, 针对 Qoder ~/.qoder-cn JSONL / main.sqlite
 # 自定义目录: $env:HERMES_HOME="D:\...\data\hermes-home"; cargo test --lib scan_real_hermes_home -- --ignored --nocapture
 cargo test --test integration                                           # 导入-统计-导出全链路
 cargo test --release --test integration perf_100k -- --ignored --nocapture   # 10 万行性能验收
@@ -244,7 +275,9 @@ token-usage-tracker/
 │  ├─ src/hermes_watcher.rs # Hermes Agent state.db 累计计数取增量
 │  ├─ src/mimo_watcher.rs   # MiMo Code mimocode.db assistant tokens 增量检测
 │  ├─ src/zcode_watcher.rs  # ZCode db.sqlite model_usage 逐次调用检测
-│  ├─ src/doubao_watcher.rs # 豆包本地明文 JSONL 检测与桌面端状态探测
+│  ├─ src/doubao_watcher.rs # 豆包 Agent 轨迹估算 + 明文 JSONL 检测与桌面端探测
+│  ├─ src/antigravity_watcher.rs # Antigravity transcript.jsonl 增量检测
+│  ├─ src/ide_watchers.rs   # Qoder / Trae / Cursor 统一只读检测器
 │  ├─ src/watcher_support.rs # 本机 SQLite 检测器共用只读连接/指纹
 │  └─ tests/integration.rs  # 端到端集成测试
 └─ scripts/                 # 图标生成等辅助脚本
@@ -273,6 +306,16 @@ token-usage-tracker/
 - CSV 导入界面暂未开放（后端解析已实现并测试覆盖，计划在后续版本回归）
 
 ## 更新日志
+
+### v0.5.1
+
+- 🫘 **豆包桌面端 Agent / 编程模式零配置检测**：增量扫描 `User Data\<Profile>\.doubao\agent_mode\workspace\.sessions\**\trajectory.jsonl`，按每轮中英混排正文与图片占位估算 Token，并自动读取 `coding/snapshot` 回填历史真实时间戳
+- 🚀 **新增 Antigravity / Qoder / Cursor / Trae 自动检测**：
+  - **Antigravity**：增量解析 `~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl`，精确统计未缓存输入、缓存命中与输出 Token
+  - **Qoder / Qoder CN**：增量解析 `~/.qoder-cn/projects/**/*.jsonl`（兼容 `auto` 模式正文估算与 `credits` / 上下文占比记录），同时支持 `main.sqlite` 与 `local.db`（`chat_message.token_info`）
+  - **Cursor / Trae**：支持 `state.vscdb`（`cursorDiskKV` / `ItemTable` / `workspaceStorage`）只读探测与采集，Trae 加密库场景清晰提示通过透明代理接入
+- 🎨 **看板顶部检测状态条布局优化**：固定紧凑单行高度、禁止右侧时间范围按钮组竖排折行、超长通道列表自动 `…` 省略、本地代理告警收起为胶囊标签，鼠标悬停弹出浮框完整展示所有通道与告警详情
+- 🔧 修复 Windows GNU 工具链下 `cargo test --lib` 因缺少 ComCtl32 v6 清单导致的 `0xc0000139` 退出问题
 
 ### v0.5.0
 
