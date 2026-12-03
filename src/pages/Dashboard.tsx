@@ -8,17 +8,20 @@ import {
   collectorStatus,
   cursorStatus,
   doubaoStatus,
+  getAnalyticsInsights,
   getDailyTrend,
   getDashboard,
   getHourlyTrend,
   getSettings,
   hermesStatus,
+  listPrices,
   listRecords,
   mimoStatus,
   qoderStatus,
   traeStatus,
   workbuddyStatus,
   zcodeStatus,
+  type AnalyticsInsights,
   type AntigravityWatcherInfo,
   type ClaudeCodeWatcherInfo,
   type CodexWatcherInfo,
@@ -30,15 +33,25 @@ import {
   type HourTrendPoint,
   type IdeWatcherInfo,
   type MimoWatcherInfo,
+  type ModelPrice,
   type RecordFilter,
+  type SettingsView,
   type TrendPoint,
   type UsageRecord,
   type WorkBuddyWatcherInfo,
   type ZcodeWatcherInfo,
 } from '../api/client'
-import type { SettingsView } from '../api/client'
+import {
+  CacheRateComparison,
+  ModelCostSimulator,
+  ModelEfficiencyScatter,
+  TokenFlowSankey,
+} from '../components/AnalyticsCharts'
 import CalendarHeatmap from '../components/CalendarHeatmap'
 import Chart from '../components/Chart'
+import DrilldownDrawer, { type DrawerState } from '../components/DrilldownDrawer'
+import ReportModal from '../components/ReportModal'
+import Sparkline from '../components/Sparkline'
 import WeekdayHourHeatmap from '../components/WeekdayHourHeatmap'
 import {
   costNumber,
@@ -46,21 +59,37 @@ import {
   displayCost,
   fmtClock,
   fmtCostNumber,
+  fmtDate,
   fmtTokens,
+  localDateStr,
   sourceLabel,
   sourceShort,
   todayLocal,
 } from '../utils/format'
+import { useIsDark } from '../utils/theme'
 
-/** 轮询间隔(ms) */
+export type AnalyticsView = 'overview' | 'cost' | 'sessions' | 'patterns'
+
 const POLL_MS = 5000
 
-const RANGES = [
+type RangeKey = 'today' | 'yesterday' | '7' | '30' | 'month' | '' | 'custom'
+
+const RANGES: { key: RangeKey; label: string }[] = [
   { key: 'today', label: '今日' },
+  { key: 'yesterday', label: '昨日' },
   { key: '7', label: '近7天' },
   { key: '30', label: '近30天' },
+  { key: 'month', label: '本月' },
   { key: '', label: '全部' },
+  { key: 'custom', label: '自定义' },
 ]
+
+const VIEW_META: Record<AnalyticsView, { title: string; desc: string }> = {
+  overview: { title: '总览仪表盘', desc: '核心指标、环比趋势与多维分布一屏掌握' },
+  cost: { title: '成本与效率', desc: '缓存省钱审计、Token 流向桑基图与模型性价比象限' },
+  sessions: { title: '会话与项目', desc: '高耗会话上下文膨胀诊断与项目维度归因' },
+  patterns: { title: '时间与习惯', desc: '年度活跃日历、7×24 时段热力与工作日/周末规律' },
+}
 
 type TrendMode = 'overview' | 'breakdown' | 'calls'
 type DimKey = 'model' | 'source' | 'provider' | 'project'
@@ -83,7 +112,7 @@ const PALETTE = ['#2563eb', '#10b981', '#f59e0b', '#8b5cf6', '#ec4899', '#06b6d4
 
 interface ViewData {
   dash: DashboardData
-  /** 全量(不限日期)按日趋势, 供日历点状图展示全年/近12个月 */
+  insights: AnalyticsInsights
   dailyAll: TrendPoint[]
   hourly: HourTrendPoint[]
   recent: UsageRecord[]
@@ -99,82 +128,148 @@ interface ViewData {
   qdStatus: IdeWatcherInfo | null
   trStatus: IdeWatcherInfo | null
   cuStatus: IdeWatcherInfo | null
-  /** 各来源(软件)用量; 后端忽略 source 自身筛选, 便于标签栏始终显示各家对比 */
   sources: DistBucket[]
 }
 
-export default function Dashboard() {
+export default function Dashboard({
+  view = 'overview',
+  onChangeView,
+  onOpenSettings,
+}: {
+  view?: AnalyticsView
+  onChangeView?: (v: AnalyticsView) => void
+  onOpenSettings?: () => void
+}) {
   const [vd, setVd] = useState<ViewData | null>(null)
   const [settings, setSettings] = useState<SettingsView>({
     display_currency: 'CNY',
     usd_cny_rate: 7.1,
     collector_upstream: 'https://api.deepseek.com',
     hermes_home: '',
+    monthly_budget_usd: null,
+    daily_budget_usd: null,
+    theme: 'system',
   })
-  const [range, setRange] = useState('today')
-  /** 采集来源筛选: '' = 全部软件 */
+
+  // ── 全局多维筛选条件 ──
+  const [range, setRange] = useState<RangeKey>('7')
+  const [customFrom, setCustomFrom] = useState<string>(() => daysAgoLocal(6))
+  const [customTo, setCustomTo] = useState<string>(() => todayLocal())
   const [source, setSource] = useState('')
+  const [modelFilter, setModelFilter] = useState('')
+  const [projectFilter, setProjectFilter] = useState('')
+
+  // ── 图表局部视图状态 ──
   const [trendMode, setTrendMode] = useState<TrendMode>('overview')
   const [distDim, setDistDim] = useState<DimKey>('model')
   const [distMetric, setDistMetric] = useState<MetricKey>('tokens')
-  const [rankDim, setRankDim] = useState<DimKey>('model')
+  const [rankDim, setRankDim] = useState<DimKey>('project')
   const [rankMetric, setRankMetric] = useState<MetricKey>('tokens')
+  const [cacheDim, setCacheDim] = useState<'source' | 'model'>('source')
+  const [comparePrev, setComparePrev] = useState(false)
+  const [reportOpen, setReportOpen] = useState(false)
+  const [prices, setPrices] = useState<ModelPrice[]>([])
+  const [drawer, setDrawer] = useState<DrawerState>(null)
   const [error, setError] = useState<string | null>(null)
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null)
-  const rangeRef = useRef(range)
-  rangeRef.current = range
-  const sourceRef = useRef(source)
-  sourceRef.current = source
 
-  const isDark =
-    typeof window !== 'undefined' &&
-    window.matchMedia?.('(prefers-color-scheme: dark)').matches
-  const chartTextColor = isDark ? '#9ca3af' : '#6b7280'
-  const chartSplitColor = isDark ? '#2b2f38' : '#e5e7eb'
+  const filterStateRef = useRef({
+    range,
+    customFrom,
+    customTo,
+    source,
+    modelFilter,
+    projectFilter,
+  })
+  filterStateRef.current = { range, customFrom, customTo, source, modelFilter, projectFilter }
+
+  const isDark = useIsDark()
+  const chartTextColor = isDark ? '#94a3b8' : '#64748b'
+  const chartSplitColor = isDark ? '#262c3a' : '#e2e8f0'
 
   useEffect(() => {
     getSettings().then(setSettings).catch(() => {})
+    listPrices().then(setPrices).catch(() => {})
   }, [])
 
-  const buildFilter = useCallback((r: string, src: string): RecordFilter => {
-    const f: RecordFilter = {}
-    if (r === 'today') {
-      f.from = todayLocal()
-      f.to = todayLocal()
-    } else if (r === '7' || r === '30') {
-      f.from = daysAgoLocal(Number(r) - 1)
-      f.to = todayLocal()
-    }
-    if (src) f.source = src
-    return f
-  }, [])
+  const buildFilter = useCallback(
+    (s: typeof filterStateRef.current): RecordFilter => {
+      const f: RecordFilter = {}
+      if (s.range === 'today') {
+        f.from = todayLocal()
+        f.to = todayLocal()
+      } else if (s.range === 'yesterday') {
+        const y = daysAgoLocal(1)
+        f.from = y
+        f.to = y
+      } else if (s.range === '7' || s.range === '30') {
+        f.from = daysAgoLocal(Number(s.range) - 1)
+        f.to = todayLocal()
+      } else if (s.range === 'month') {
+        const now = new Date()
+        f.from = localDateStr(new Date(now.getFullYear(), now.getMonth(), 1))
+        f.to = todayLocal()
+      } else if (s.range === 'custom') {
+        if (s.customFrom) f.from = s.customFrom
+        if (s.customTo) f.to = s.customTo
+      }
+      if (s.source) f.source = s.source
+      if (s.modelFilter) f.model_name = s.modelFilter
+      if (s.projectFilter) f.project = s.projectFilter
+      return f
+    },
+    [],
+  )
 
   const refresh = useCallback(async () => {
-    const f = buildFilter(rangeRef.current, sourceRef.current)
-    // "最近检测到" 是活动流: 只按来源过滤, 不受日期范围限制(保留原行为)
-    const recentFilter: RecordFilter = sourceRef.current ? { source: sourceRef.current } : {}
+    const cur = filterStateRef.current
+    const f = buildFilter(cur)
+    const noDateFilter: RecordFilter = {}
+    if (cur.source) noDateFilter.source = cur.source
+    if (cur.modelFilter) noDateFilter.model_name = cur.modelFilter
+    if (cur.projectFilter) noDateFilter.project = cur.projectFilter
+
     try {
-      const [dash, dailyAll, hourly, rc, st, ccSt, cxSt, wbSt, hmSt, miSt, zcSt, dbSt, agSt, qdSt, trSt, cuSt] =
-        await Promise.all([
-          getDashboard(f),
-          getDailyTrend(recentFilter),
-          getHourlyTrend(f),
-          listRecords(recentFilter, 0, 15),
-          collectorStatus(),
-          claudeCodeStatus(),
-          codexStatus(),
-          workbuddyStatus(),
-          hermesStatus(),
-          mimoStatus(),
-          zcodeStatus(),
-          doubaoStatus(),
-          antigravityStatus(),
-          qoderStatus(),
-          traeStatus(),
-          cursorStatus(),
-        ])
+      const [
+        dash,
+        insights,
+        dailyAll,
+        hourly,
+        rc,
+        st,
+        ccSt,
+        cxSt,
+        wbSt,
+        hmSt,
+        miSt,
+        zcSt,
+        dbSt,
+        agSt,
+        qdSt,
+        trSt,
+        cuSt,
+      ] = await Promise.all([
+        getDashboard(f),
+        getAnalyticsInsights(f),
+        getDailyTrend(noDateFilter),
+        getHourlyTrend(f),
+        listRecords(noDateFilter, 0, 12),
+        collectorStatus(),
+        claudeCodeStatus(),
+        codexStatus(),
+        workbuddyStatus(),
+        hermesStatus(),
+        mimoStatus(),
+        zcodeStatus(),
+        doubaoStatus(),
+        antigravityStatus(),
+        qoderStatus(),
+        traeStatus(),
+        cursorStatus(),
+      ])
       setVd({
         dash,
+        insights,
         dailyAll,
         hourly,
         recent: rc.rows,
@@ -201,7 +296,7 @@ export default function Dashboard() {
 
   useEffect(() => {
     refresh()
-  }, [refresh, range, source])
+  }, [refresh, range, customFrom, customTo, source, modelFilter, projectFilter])
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -218,15 +313,17 @@ export default function Dashboard() {
     [settings],
   )
 
-  const rangeLabel = RANGES.find((r) => r.key === range)?.label ?? '全部'
+  const rangeLabel =
+    range === 'custom'
+      ? `${customFrom || '起'} ~ ${customTo || '止'}`
+      : RANGES.find((r) => r.key === range)?.label ?? '全部'
   const o = vd?.dash.overview
-  const monitoring = vd?.status?.started
-  const isToday = range === 'today'
+  const prevO = vd?.insights.previous_overview ?? null
+  const isSingleDay = range === 'today' || range === 'yesterday'
+  const effectiveTrendMode: TrendMode =
+    isSingleDay && trendMode === 'breakdown' ? 'overview' : trendMode
 
-  // 今日视图没有按小时的输入/输出分列, 切回今日时自动回落到 overview
-  const effectiveTrendMode: TrendMode = isToday && trendMode === 'breakdown' ? 'overview' : trendMode
-
-  // ── 效率衍生指标 ──
+  // ── 效率衍生指标 & 环比 ──
   const metrics = useMemo(() => {
     const prompt = o?.prompt_tokens ?? 0
     const completion = o?.completion_tokens ?? 0
@@ -241,6 +338,17 @@ export default function Dashboard() {
     const avgCostPerDay =
       days > 0 && o?.cost_usd !== null && o?.cost_usd !== undefined ? o.cost_usd / days : null
     const ioRatio = completion > 0 ? prompt / completion : null
+
+    const pctDelta = (cur: number | null | undefined, prev: number | null | undefined) => {
+      if (cur === null || cur === undefined || prev === null || prev === undefined) return null
+      if (prev <= 0) return cur > 0 ? 100 : null
+      return ((cur - prev) / prev) * 100
+    }
+
+    const tokenDelta = prevO ? pctDelta(total, prevO.total_tokens) : null
+    const costDelta = prevO ? pctDelta(o?.cost_usd ?? 0, prevO.cost_usd ?? 0) : null
+    const callsDelta = prevO ? pctDelta(calls, prevO.record_count) : null
+
     return {
       prompt,
       completion,
@@ -254,30 +362,165 @@ export default function Dashboard() {
       avgPerDay,
       avgCostPerDay,
       ioRatio,
+      tokenDelta,
+      costDelta,
+      callsDelta,
     }
-  }, [o])
+  }, [o, prevO])
 
-  // ── 1) 主趋势图（支持 Token+费用 / 构成堆叠 / 调用次数） ──
+  // ── Sparkline 序列 ──
+  const sparkData = useMemo(() => {
+    if (isSingleDay) {
+      const h = vd?.hourly ?? []
+      return {
+        tokens: h.map((p) => p.total_tokens),
+        cost: h.map((p) => costNumber(p.cost_usd, cc)),
+        calls: h.map((p) => p.record_count),
+      }
+    }
+    const t = vd?.dash.trend ?? []
+    return {
+      tokens: t.map((p) => p.total_tokens),
+      cost: t.map((p) => costNumber(p.cost_usd, cc)),
+      calls: t.map((p) => p.record_count),
+    }
+  }, [vd, isSingleDay, cc])
+
+  // ── 本月预算与燃尽预测(基于全量 dailyAll 计算当月累计) ──
+  const budgetSummary = useMemo(() => {
+    const dailyAll = vd?.dailyAll ?? []
+    const now = new Date()
+    const ymPrefix = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
+    const todayKey = todayLocal()
+    let monthCostUsd = 0
+    let todayCostUsd = 0
+    let monthActiveDays = 0
+    for (const p of dailyAll) {
+      if (p.day.startsWith(ymPrefix)) {
+        monthCostUsd += p.cost_usd ?? 0
+        if ((p.cost_usd ?? 0) > 0) monthActiveDays += 1
+      }
+      if (p.day === todayKey) {
+        todayCostUsd += p.cost_usd ?? 0
+      }
+    }
+    const dayOfMonth = now.getDate()
+    const daysInMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate()
+    const projectedMonthUsd = dayOfMonth > 0 ? (monthCostUsd / dayOfMonth) * daysInMonth : 0
+    return {
+      monthCostUsd,
+      todayCostUsd,
+      projectedMonthUsd,
+      monthActiveDays,
+      dayOfMonth,
+      daysInMonth,
+    }
+  }, [vd?.dailyAll])
+
+  // ── 本地智能洞察(纯规则计算，零联网) ──
+  const smartInsights = useMemo(() => {
+    const list: { kind: 'info' | 'good' | 'warn'; icon: string; text: string }[] = []
+    if (!vd) return list
+
+    const topModel = vd.dash.by_model[0]
+    const topSrc = (source ? vd.sources.filter((s) => s.key === source) : vd.sources)[0]
+    if (metrics.tokenDelta !== null && metrics.total > 0) {
+      const dir = metrics.tokenDelta >= 0 ? '上升' : '下降'
+      const abs = Math.abs(metrics.tokenDelta).toFixed(1)
+      const driver = topModel ? `，主力消耗模型为 ${topModel.key}` : ''
+      list.push({
+        kind: metrics.tokenDelta > 30 ? 'warn' : metrics.tokenDelta < -10 ? 'good' : 'info',
+        icon: metrics.tokenDelta > 30 ? '⚡' : metrics.tokenDelta < -10 ? '📉' : '📊',
+        text: `${rangeLabel} Token 用量较上一等长周期${dir} ${abs}%${driver}`,
+      })
+    } else if (topSrc && metrics.total > 0) {
+      const share = ((topSrc.total_tokens / metrics.total) * 100).toFixed(1)
+      list.push({
+        kind: 'info',
+        icon: '🧭',
+        text: `${rangeLabel}主力工具为 ${sourceLabel(topSrc.key)}（占 ${share}%），累计 ${fmtTokens(topSrc.total_tokens)} Tokens`,
+      })
+    }
+
+    const savedUsd = vd.insights.cache_savings_usd
+    if (metrics.cacheRate !== null && metrics.cached > 0) {
+      const savedText = savedUsd > 0.0001 ? `，估算已为你节省 ${displayCost(savedUsd, cc)}` : ''
+      list.push({
+        kind: metrics.cacheRate >= 45 ? 'good' : 'info',
+        icon: '💎',
+        text: `缓存命中率 ${metrics.cacheRate.toFixed(1)}%（命中 ${fmtTokens(metrics.cached)} Tokens）${savedText}`,
+      })
+    }
+
+    const bloated = vd.insights.top_sessions.find((s) => s.max_single_prompt >= 100_000)
+    if (bloated) {
+      list.push({
+        kind: 'warn',
+        icon: '🎈',
+        text: `检测到高上下文会话（${sourceLabel(bloated.source)} 单轮峰值 ${fmtTokens(bloated.max_single_prompt)} Tokens），适时新开会话可显著降本`,
+      })
+    } else if (
+      settings.monthly_budget_usd &&
+      budgetSummary.projectedMonthUsd > settings.monthly_budget_usd
+    ) {
+      list.push({
+        kind: 'warn',
+        icon: '⚠',
+        text: `按本月当前节奏，月底预计花费 ${displayCost(budgetSummary.projectedMonthUsd, cc)}，已超出月预算 ${displayCost(settings.monthly_budget_usd, cc)}`,
+      })
+    }
+
+    return list.slice(0, 3)
+  }, [vd, metrics, rangeLabel, source, cc, settings.monthly_budget_usd, budgetSummary])
+
+  // ── 工作日 vs 周末对比 ──
+  const weekdayVsWeekend = useMemo(() => {
+    const pts = vd?.dash.trend ?? []
+    let wdTok = 0
+    let wdDays = 0
+    let weTok = 0
+    let weDays = 0
+    for (const p of pts) {
+      const d = new Date(`${p.day}T12:00:00`)
+      if (Number.isNaN(d.getTime())) continue
+      const dow = d.getDay()
+      if (dow === 0 || dow === 6) {
+        weTok += p.total_tokens
+        weDays += 1
+      } else {
+        wdTok += p.total_tokens
+        wdDays += 1
+      }
+    }
+    const wdAvg = wdDays > 0 ? Math.round(wdTok / wdDays) : 0
+    const weAvg = weDays > 0 ? Math.round(weTok / weDays) : 0
+    const total = wdTok + weTok
+    return {
+      wdTok,
+      wdDays,
+      wdAvg,
+      weTok,
+      weDays,
+      weAvg,
+      wdShare: total > 0 ? (wdTok / total) * 100 : 0,
+      weShare: total > 0 ? (weTok / total) * 100 : 0,
+    }
+  }, [vd?.dash.trend])
+
+  // ── 1) 主趋势图 ──
   const trendOption = useMemo<EChartsOption>(() => {
     const axisCommon = {
       axisLabel: { color: chartTextColor },
       splitLine: { lineStyle: { color: chartSplitColor } },
     }
-    if (isToday) {
+    if (isSingleDay) {
       const points = vd?.hourly ?? []
       const labels = points.map((p) => `${Number(p.hour.slice(11))}:00`)
       if (effectiveTrendMode === 'calls') {
         return {
-          tooltip: {
-            trigger: 'axis',
-            valueFormatter: (v) => `${Number(v)} 次`,
-          },
+          tooltip: { trigger: 'axis', valueFormatter: (v) => `${Number(v)} 次` },
           grid: { left: 56, right: 24, top: 24, bottom: 26 },
-          xAxis: {
-            type: 'category',
-            data: labels,
-            axisLabel: { interval: 3, color: chartTextColor },
-          },
+          xAxis: { type: 'category', data: labels, axisLabel: { interval: 3, color: chartTextColor } },
           yAxis: [{ type: 'value', name: '次数', minInterval: 1, ...axisCommon }],
           series: [
             {
@@ -295,11 +538,7 @@ export default function Dashboard() {
         tooltip: { trigger: 'axis' },
         legend: { data: ['Token', '费用'], textStyle: { color: chartTextColor } },
         grid: { left: 64, right: 64, top: 32, bottom: 26 },
-        xAxis: {
-          type: 'category',
-          data: labels,
-          axisLabel: { interval: 3, color: chartTextColor },
-        },
+        xAxis: { type: 'category', data: labels, axisLabel: { interval: 3, color: chartTextColor } },
         yAxis: [
           { type: 'value', name: 'Tokens', ...axisCommon },
           { type: 'value', name: '费用', splitLine: { show: false }, axisLabel: { color: chartTextColor } },
@@ -310,7 +549,7 @@ export default function Dashboard() {
             type: 'bar',
             data: points.map((p) => p.total_tokens),
             itemStyle: { color: '#2563eb', borderRadius: [3, 3, 0, 0] },
-            barMaxWidth: 14,
+            barMaxWidth: 16,
             tooltip: { valueFormatter: (v) => fmtTokens(Number(v)) },
           },
           {
@@ -368,10 +607,7 @@ export default function Dashboard() {
 
     if (effectiveTrendMode === 'calls') {
       return {
-        tooltip: {
-          trigger: 'axis',
-          valueFormatter: (v) => `${Number(v)} 次`,
-        },
+        tooltip: { trigger: 'axis', valueFormatter: (v) => `${Number(v)} 次` },
         grid: { left: 56, right: 24, top: 24, bottom: 26 },
         xAxis: { type: 'category', data: days, axisLabel: { color: chartTextColor } },
         yAxis: [{ type: 'value', name: '次数', minInterval: 1, ...axisCommon }],
@@ -388,10 +624,44 @@ export default function Dashboard() {
       }
     }
 
+    // 异常尖峰日识别(当点数 >= 5 时，标出超过 mean + 1.5*std 的高峰点)
+    const tokVals = points.map((p) => p.total_tokens)
+    const meanTok = tokVals.length > 0 ? tokVals.reduce((a, b) => a + b, 0) / tokVals.length : 0
+    const stdTok =
+      tokVals.length >= 5
+        ? Math.sqrt(tokVals.reduce((a, b) => a + (b - meanTok) ** 2, 0) / tokVals.length)
+        : 0
+    const peakPoints =
+      tokVals.length >= 5 && stdTok > 0
+        ? points
+            .map((p, idx) =>
+              p.total_tokens > meanTok + 1.5 * stdTok && p.total_tokens > 0
+                ? {
+                    name: '尖峰',
+                    coord: [idx, p.total_tokens],
+                    value: 'Peak',
+                    itemStyle: { color: '#ef4444' },
+                  }
+                : null,
+            )
+            .filter((x): x is NonNullable<typeof x> => x !== null)
+            .slice(0, 3)
+        : []
+
+    const prevPts = vd?.insights.previous_trend ?? []
+    const showCompare = comparePrev && prevPts.length > 0
+    // 将上周期每日趋势按索引对齐到当前横轴
+    const prevAligned = showCompare
+      ? points.map((_, idx) => prevPts[idx]?.total_tokens ?? 0)
+      : []
+
     return {
       tooltip: { trigger: 'axis' },
-      legend: { data: ['总Token', '费用'], textStyle: { color: chartTextColor } },
-      grid: { left: 64, right: 64, top: 32, bottom: 26 },
+      legend: {
+        data: showCompare ? ['总Token', '上周期Token', '费用'] : ['总Token', '费用'],
+        textStyle: { color: chartTextColor },
+      },
+      grid: { left: 64, right: 64, top: 36, bottom: 26 },
       xAxis: { type: 'category', data: days, axisLabel: { color: chartTextColor } },
       yAxis: [
         { type: 'value', name: 'Tokens', ...axisCommon },
@@ -401,10 +671,31 @@ export default function Dashboard() {
         {
           name: '总Token',
           type: 'bar',
-          data: points.map((p) => p.total_tokens),
+          data: tokVals,
           itemStyle: { color: '#2563eb', borderRadius: [3, 3, 0, 0] },
           tooltip: { valueFormatter: (v) => fmtTokens(Number(v)) },
+          markPoint:
+            peakPoints.length > 0
+              ? {
+                  symbolSize: 38,
+                  label: { color: '#fff', fontSize: 10 },
+                  data: peakPoints,
+                }
+              : undefined,
         },
+        ...(showCompare
+          ? [
+              {
+                name: '上周期Token',
+                type: 'line' as const,
+                smooth: true,
+                data: prevAligned,
+                lineStyle: { type: 'dashed' as const, width: 2, color: '#94a3b8' },
+                itemStyle: { color: '#94a3b8' },
+                tooltip: { valueFormatter: (v: unknown) => fmtTokens(Number(v)) },
+              },
+            ]
+          : []),
         {
           name: '费用',
           type: 'line',
@@ -416,7 +707,18 @@ export default function Dashboard() {
         },
       ],
     }
-  }, [vd, isToday, effectiveTrendMode, cc, chartTextColor, chartSplitColor])
+  }, [vd, isSingleDay, effectiveTrendMode, comparePrev, cc, chartTextColor, chartSplitColor])
+
+  const handleTrendClick = useCallback(
+    (params: unknown) => {
+      if (isSingleDay || !vd) return
+      const idx = (params as { dataIndex?: number })?.dataIndex
+      if (idx === undefined || idx < 0 || idx >= vd.dash.trend.length) return
+      const day = vd.dash.trend[idx].day
+      setDrawer({ kind: 'day', day, baseFilter: buildFilter(filterStateRef.current) })
+    },
+    [isSingleDay, vd, buildFilter],
+  )
 
   // ── 2) Token 构成环形图 ──
   const compositionOption = useMemo<EChartsOption>(() => {
@@ -434,10 +736,7 @@ export default function Dashboard() {
           return `${item.name ?? ''}<br/>${fmtTokens(item.value ?? 0)} (${item.percent ?? 0}%)`
         },
       },
-      legend: {
-        bottom: 0,
-        textStyle: { color: chartTextColor, fontSize: 12 },
-      },
+      legend: { bottom: 0, textStyle: { color: chartTextColor, fontSize: 12 } },
       series: [
         {
           name: 'Token 构成',
@@ -488,7 +787,7 @@ export default function Dashboard() {
     [cc],
   )
 
-  // ── 3) 多维占比环形图（模型 / 软件 / 厂商 / 项目 × Token / 费用 / 次数） ──
+  // ── 3) 多维占比环形图（点击软件/模型/项目联动筛选） ──
   const distPieData = useMemo(() => {
     const raw = bucketsFor(distDim)
       .map((b) => ({
@@ -549,10 +848,11 @@ export default function Dashboard() {
 
   const handleDistPieClick = useCallback(
     (params: unknown) => {
-      if (distDim !== 'source') return
       const key = (params as { data?: { rawKey?: string } })?.data?.rawKey
-      if (!key || key === '__other__') return
-      setSource((prev) => (prev === key ? '' : key))
+      if (!key || key === '__other__' || key === '(未标注)') return
+      if (distDim === 'source') setSource((prev) => (prev === key ? '' : key))
+      else if (distDim === 'model') setModelFilter((prev) => (prev === key ? '' : key))
+      else if (distDim === 'project') setProjectFilter((prev) => (prev === key ? '' : key))
     },
     [distDim],
   )
@@ -572,11 +872,6 @@ export default function Dashboard() {
     [rankRows, metricVal, rankMetric],
   )
 
-  /**
-   * 标签栏键: 历史全部来源 ∪ 当前时间段有数据的来源。
-   * 必须用全量列表 —— 否则跨天/换时间段后, 没数据的软件连标签一起消失,
-   * 用户会以为数据丢了(实际只是不在当前时间段)。
-   */
   const chipKeys = (() => {
     const inRange = allSources.map((s) => s.key)
     const known = vd?.dash.sources_all ?? []
@@ -584,126 +879,214 @@ export default function Dashboard() {
     return [...inRange, ...extra]
   })()
 
-  /** 正在运行的自动检测通道(可叠加) */
-  const hmReady = !!(vd?.hmStatus?.started && !vd?.hmStatus?.error)
-  const miReady = !!(vd?.miStatus?.started && !vd?.miStatus?.error)
-  const zcReady = !!(vd?.zcStatus?.started && !vd?.zcStatus?.error)
-  const dbAgentReady = !!(vd?.dbStatus?.started && vd?.dbStatus?.mode === 'agent' && !vd?.dbStatus?.error)
-  const dbLocalReady = !!(vd?.dbStatus?.started && vd?.dbStatus?.mode === 'local' && !vd?.dbStatus?.error)
-  const dbProxyReady = !!(monitoring && vd?.dbStatus?.started && !vd?.dbStatus?.error)
-  const agReady = !!(vd?.agStatus?.started && !vd?.agStatus?.error)
-  const qdReady = !!(vd?.qdStatus?.started && !vd?.qdStatus?.error)
-  const trReady = !!(vd?.trStatus?.started && !vd?.trStatus?.error)
-  const cuReady = !!(vd?.cuStatus?.started && !vd?.cuStatus?.error)
+  // ── 通道在线计数 ──
+  const monitoring = !!vd?.status?.started
   const activeChannels = [
-    monitoring ? 'DSH' : null,
+    monitoring ? '本地代理' : null,
     vd?.ccStatus?.started ? 'Claude Code' : null,
     vd?.cxStatus?.started ? 'Codex' : null,
     vd?.wbStatus?.started ? 'WorkBuddy' : null,
-    hmReady ? 'Hermes Agent' : null,
-    miReady ? 'MiMo Code' : null,
-    zcReady ? 'ZCode' : null,
-    dbAgentReady || dbLocalReady ? '豆包' : null,
-    agReady ? 'Antigravity' : null,
-    qdReady ? 'Qoder' : null,
-    trReady ? 'Trae' : null,
-    cuReady ? 'Cursor' : null,
+    vd?.hmStatus?.started && !vd?.hmStatus?.error ? 'Hermes' : null,
+    vd?.miStatus?.started && !vd?.miStatus?.error ? 'MiMo' : null,
+    vd?.zcStatus?.started && !vd?.zcStatus?.error ? 'ZCode' : null,
+    vd?.dbStatus?.started && !vd?.dbStatus?.error ? '豆包' : null,
+    vd?.agStatus?.started && !vd?.agStatus?.error ? 'Antigravity' : null,
+    vd?.qdStatus?.started && !vd?.qdStatus?.error ? 'Qoder' : null,
+    vd?.trStatus?.started && !vd?.trStatus?.error ? 'Trae' : null,
+    vd?.cuStatus?.started && !vd?.cuStatus?.error ? 'Cursor' : null,
   ].filter((x): x is string => x !== null)
+
+  const hasActiveFilters = Boolean(source || modelFilter || projectFilter)
+  const meta = VIEW_META[view]
+
+  // ── 费用口径占比 ──
+  const costSourceStats = useMemo(() => {
+    const rows = vd?.insights.cost_sources ?? []
+    const totalRecs = rows.reduce((acc, r) => acc + r.record_count, 0)
+    const mapLabel: Record<string, { label: string; color: string }> = {
+      official: { label: '官方精确账单', color: '#10b981' },
+      computed: { label: '单价库自动估算', color: '#2563eb' },
+      manual: { label: '手动录入/编辑', color: '#8b5cf6' },
+      unknown: { label: '未计价', color: '#94a3b8' },
+    }
+    return {
+      totalRecs,
+      items: rows.map((r) => ({
+        ...r,
+        label: mapLabel[r.cost_source]?.label ?? r.cost_source,
+        color: mapLabel[r.cost_source]?.color ?? '#94a3b8',
+        pct: totalRecs > 0 ? (r.record_count / totalRecs) * 100 : 0,
+      })),
+    }
+  }, [vd?.insights.cost_sources])
 
   return (
     <div className="page dash-page">
-      {/* ── 检测状态横幅 ── */}
-      <div className={`monitor-bar ${activeChannels.length > 0 ? 'on' : 'off'}`}>
-        <span className="dot" />
-        <div className="monitor-hover-wrap" tabIndex={0}>
-          <div className="monitor-summary">
-            <strong className="monitor-channels">
-              {activeChannels.length
-                ? `${activeChannels.join(' + ')} 自动检测中`
-                : '检测服务未运行'}
-            </strong>
-            {lastUpdated && (
-              <span className="monitor-refresh">
-                {POLL_MS / 1000}s 刷新 · {fmtClock(lastUpdated)}
-              </span>
-            )}
-            {!monitoring && vd?.status?.error && (
-              <span className="monitor-warn-pill">⚠ 本地代理未启动</span>
-            )}
-          </div>
-          <div className="monitor-popover" role="tooltip">
-            <div className="monitor-popover-head">
-              <strong>
-                {activeChannels.length
-                  ? `自动检测中（${activeChannels.length} 个通道）`
-                  : '检测服务未运行'}
-              </strong>
-              {lastUpdated && (
-                <span className="muted">
-                  每 {POLL_MS / 1000}s 自动刷新 · 更新于 {fmtClock(lastUpdated)}
-                </span>
-              )}
-            </div>
-            {activeChannels.length > 0 && (
-              <div className="monitor-popover-chips">
-                {activeChannels.map((ch) => (
-                  <span key={ch} className="monitor-popover-chip">
-                    {ch}
-                  </span>
-                ))}
-              </div>
-            )}
-            {!monitoring && vd?.status?.error && (
-              <div className="monitor-popover-warn">
-                本地代理/上报未启动：{vd.status.error}
-              </div>
-            )}
-          </div>
+      {/* ── 顶部工作台标题 + 通道胶囊 ── */}
+      <div className="workbench-header">
+        <div className="workbench-title-group">
+          <h2>{meta.title}</h2>
+          <span className="muted" style={{ fontSize: 12.5 }}>
+            {meta.desc}
+          </span>
         </div>
-        <div className="seg">
-          {RANGES.map((r) => (
-            <button
-              key={r.key}
-              className={`seg-btn ${range === r.key ? 'active' : ''}`}
-              onClick={() => setRange(r.key)}
-            >
-              {r.label}
-            </button>
-          ))}
+
+        <div className="row" style={{ gap: 8 }}>
+          <button
+            className="btn primary"
+            style={{ padding: '5px 12px', fontSize: 12.5 }}
+            onClick={() => setReportOpen(true)}
+            title="一键生成周报/月报复盘卡片，支持导出高清 PNG 长图或 Markdown"
+          >
+            📊 生成报告
+          </button>
+          <button
+            className={`channel-pill ${activeChannels.length > 0 ? 'on' : ''}`}
+            onClick={() => setDrawer({ kind: 'channels' })}
+            title="点击查看全部自动检测通道与本地代理详情"
+          >
+            <span className="dot" />
+            <span>
+              {activeChannels.length > 0
+                ? `${activeChannels.length} 个通道运行中`
+                : '检测未运行'}
+            </span>
+            {lastUpdated && <span className="muted">· {fmtClock(lastUpdated)}</span>}
+          </button>
         </div>
       </div>
 
-      {/* ── 采集来源(软件)筛选标签 ── */}
-      <div className="src-bar">
-        <span className="src-label">采集来源</span>
-        <button
-          className={`src-chip ${source === '' ? 'active' : ''}`}
-          onClick={() => setSource('')}
-        >
-          全部
-        </button>
-        {chipKeys.map((k) => {
-          const bucket = allSources.find((s) => s.key === k)
-          const tokens = bucket?.total_tokens ?? 0
-          const isEmpty = tokens === 0
-          return (
-            <button
-              key={k}
-              className={`src-chip ${source === k ? 'active' : ''} ${isEmpty ? 'empty' : ''}`}
-              onClick={() => setSource(k)}
-              title={
-                isEmpty
-                  ? `${sourceLabel(k)}：${rangeLabel}无数据（历史有记录，可切换到「全部」查看）`
-                  : `${bucket?.record_count ?? 0} 条记录 · ${rangeLabel}`
-              }
+      {/* ── 吸顶多维筛选栏 ── */}
+      <div className="filter-dock">
+        <div className="filter-row">
+          <div className="seg">
+            {RANGES.map((r) => (
+              <button
+                key={r.key}
+                className={`seg-btn ${range === r.key ? 'active' : ''}`}
+                onClick={() => setRange(r.key)}
+              >
+                {r.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="filter-selects">
+            {range === 'custom' && (
+              <div className="date-range-inputs">
+                <input
+                  type="date"
+                  className="date-input-sm"
+                  value={customFrom}
+                  onChange={(e) => setCustomFrom(e.target.value)}
+                />
+                <span>至</span>
+                <input
+                  type="date"
+                  className="date-input-sm"
+                  value={customTo}
+                  onChange={(e) => setCustomTo(e.target.value)}
+                />
+              </div>
+            )}
+
+            <select
+              className="filter-select"
+              value={modelFilter}
+              onChange={(e) => setModelFilter(e.target.value)}
+              title="按模型筛选"
             >
-              {sourceLabel(k)}
-              <em>{fmtTokens(tokens)}</em>
+              <option value="">全部模型</option>
+              {(vd?.dash.known_models ?? []).map((m) => (
+                <option key={m} value={m}>
+                  {m}
+                </option>
+              ))}
+            </select>
+
+            <select
+              className="filter-select"
+              value={projectFilter}
+              onChange={(e) => setProjectFilter(e.target.value)}
+              title="按项目筛选"
+            >
+              <option value="">全部项目</option>
+              {(vd?.dash.known_projects ?? []).map((p) => (
+                <option key={p} value={p}>
+                  {shortProjectName(p)}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        {/* 来源标签栏 */}
+        <div className="src-bar">
+          <span className="src-label">软件</span>
+          <button
+            className={`src-chip ${source === '' ? 'active' : ''}`}
+            onClick={() => setSource('')}
+          >
+            全部
+          </button>
+          {chipKeys.map((k) => {
+            const bucket = allSources.find((s) => s.key === k)
+            const tokens = bucket?.total_tokens ?? 0
+            const isEmpty = tokens === 0
+            return (
+              <button
+                key={k}
+                className={`src-chip ${source === k ? 'active' : ''} ${isEmpty ? 'empty' : ''}`}
+                onClick={() => setSource(source === k ? '' : k)}
+                title={
+                  isEmpty
+                    ? `${sourceLabel(k)}：${rangeLabel}无数据`
+                    : `${bucket?.record_count ?? 0} 条记录 · ${rangeLabel}`
+                }
+              >
+                {sourceLabel(k)}
+                <em>{fmtTokens(tokens)}</em>
+              </button>
+            )
+          })}
+        </div>
+
+        {/* 已激活筛选条件 Pill */}
+        {hasActiveFilters && (
+          <div className="active-filters">
+            <span className="muted" style={{ fontSize: 12 }}>
+              已筛选:
+            </span>
+            {source && (
+              <span className="filter-pill">
+                软件: {sourceLabel(source)}
+                <button onClick={() => setSource('')}>×</button>
+              </span>
+            )}
+            {modelFilter && (
+              <span className="filter-pill">
+                模型: {modelFilter}
+                <button onClick={() => setModelFilter('')}>×</button>
+              </span>
+            )}
+            {projectFilter && (
+              <span className="filter-pill">
+                项目: {shortProjectName(projectFilter)}
+                <button onClick={() => setProjectFilter('')}>×</button>
+              </span>
+            )}
+            <button
+              className="btn"
+              style={{ padding: '2px 9px', fontSize: 12 }}
+              onClick={() => {
+                setSource('')
+                setModelFilter('')
+                setProjectFilter('')
+              }}
+            >
+              清空全部
             </button>
-          )
-        })}
-        {vd && chipKeys.length === 0 && (
-          <span className="muted">暂无来源数据</span>
+          </div>
         )}
       </div>
 
@@ -714,89 +1097,240 @@ export default function Dashboard() {
         </div>
       )}
 
-      {vd && (
+      {!vd && !error && <p className="loading">加载分析数据中…</p>}
+
+      {vd && view === 'overview' && (
         <>
-          {/* ── 核心大数字区 ── */}
+          {/* ── 智能洞察摘要 ── */}
+          {smartInsights.length > 0 && (
+            <div className="insight-strip">
+              {smartInsights.map((ins, i) => (
+                <div key={i} className={`insight-item ${ins.kind}`}>
+                  <span className="insight-ico">{ins.icon}</span>
+                  <span>{ins.text}</span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* ── 核心 KPI 卡片（含环比 + Sparkline） ── */}
           <div className="hero-grid">
             <div className="hero-card hero-main">
-              <div className="hero-label">{rangeLabel}总Token</div>
+              <div className="kpi-card-top">
+                <div className="hero-label">{rangeLabel}总 Token</div>
+                <DeltaBadge value={metrics.tokenDelta} />
+              </div>
               <div className="hero-value">{fmtTokens(o?.total_tokens)}</div>
               <div className="hero-sub">
                 输入 {fmtTokens(o?.prompt_tokens)} · 输出 {fmtTokens(o?.completion_tokens)}
                 {o && o.cached_tokens > 0 && ` · 缓存 ${fmtTokens(o.cached_tokens)}`}
               </div>
+              <Sparkline values={sparkData.tokens} color="#2563eb" />
             </div>
+
             <div className="hero-card">
-              <div className="hero-label">{rangeLabel}估算费用</div>
+              <div className="kpi-card-top">
+                <div className="hero-label">{rangeLabel}估算费用</div>
+                <DeltaBadge value={metrics.costDelta} />
+              </div>
               <div className="hero-value accent-value">{displayCost(o?.cost_usd, cc)}</div>
               <div className="hero-sub">
                 {o && o.cost_usd === null
                   ? '单价缺失→仅按官方费用计'
-                  : !isToday && metrics.avgCostPerDay !== null
+                  : !isSingleDay && metrics.avgCostPerDay !== null
                     ? `日均 ${displayCost(metrics.avgCostPerDay, cc)} · ${cc.display}`
                     : `成本口径: ${cc.display}`}
               </div>
+              <Sparkline values={sparkData.cost} color="#f59e0b" />
             </div>
+
             <div className="hero-card">
-              <div className="hero-label">上报次数</div>
+              <div className="kpi-card-top">
+                <div className="hero-label">调用 / 上报次数</div>
+                <DeltaBadge value={metrics.callsDelta} />
+              </div>
               <div className="hero-value">{o?.record_count ?? 0}</div>
               <div className="hero-sub">
                 覆盖 {o?.day_count ?? 0} 天
                 {metrics.avgPerCall !== null && ` · 均 ${fmtTokens(metrics.avgPerCall)}/次`}
               </div>
+              <Sparkline values={sparkData.calls} color="#8b5cf6" />
             </div>
+
             <div className="hero-card">
-              <div className="hero-label">使用模型</div>
-              <div className="hero-value">{o?.model_count ?? 0}</div>
+              <div className="kpi-card-top">
+                <div className="hero-label">缓存效率 & 省钱</div>
+                {metrics.cacheRate !== null && (
+                  <span className="delta-badge down">{metrics.cacheRate.toFixed(1)}%</span>
+                )}
+              </div>
+              <div className="hero-value" style={{ color: 'var(--ok)' }}>
+                {vd.insights.cache_savings_usd > 0.0001
+                  ? displayCost(vd.insights.cache_savings_usd, cc)
+                  : `${o?.model_count ?? 0} 模型`}
+              </div>
               <div className="hero-sub">
-                {o?.provider_count ?? 0} 家厂商
-                {metrics.cacheRate !== null && ` · 缓存 ${metrics.cacheRate.toFixed(1)}%`}
+                {vd.insights.cache_savings_usd > 0.0001
+                  ? `${o?.model_count ?? 0} 款模型 · ${o?.provider_count ?? 0} 家厂商`
+                  : `${o?.provider_count ?? 0} 家厂商 · 暂无缓存折扣记录`}
               </div>
             </div>
           </div>
 
-          {/* ── 主趋势图（多视角切换） ── */}
+          {/* ── 预算水位 & 月底预测条 ── */}
+          {(settings.monthly_budget_usd || settings.daily_budget_usd) ? (
+            <div className="panel budget-card">
+              <div className="panel-head" style={{ marginBottom: 0 }}>
+                <h3>预算消耗水位</h3>
+                <button className="btn" style={{ padding: '3px 10px', fontSize: 12 }} onClick={onOpenSettings}>
+                  调整预算
+                </button>
+              </div>
+              {settings.monthly_budget_usd && (
+                <div>
+                  <div className="budget-meta-row" style={{ marginBottom: 6 }}>
+                    <span>
+                      本月已用 <strong>{displayCost(budgetSummary.monthCostUsd, cc)}</strong> / 预算{' '}
+                      {displayCost(settings.monthly_budget_usd, cc)}（
+                      {Math.min(
+                        999,
+                        (budgetSummary.monthCostUsd / settings.monthly_budget_usd) * 100,
+                      ).toFixed(1)}
+                      %）
+                    </span>
+                    <span>
+                      按当前节奏月底预计：<strong>{displayCost(budgetSummary.projectedMonthUsd, cc)}</strong>
+                    </span>
+                  </div>
+                  <div className="budget-bar-track">
+                    <div
+                      className={`budget-bar-fill ${
+                        budgetSummary.monthCostUsd >= settings.monthly_budget_usd
+                          ? 'danger'
+                          : budgetSummary.monthCostUsd >= settings.monthly_budget_usd * 0.8
+                            ? 'warn'
+                            : ''
+                      }`}
+                      style={{
+                        width: `${Math.min(
+                          100,
+                          (budgetSummary.monthCostUsd / settings.monthly_budget_usd) * 100,
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+              {settings.daily_budget_usd && (
+                <div>
+                  <div className="budget-meta-row" style={{ marginBottom: 6 }}>
+                    <span>
+                      今日已用 <strong>{displayCost(budgetSummary.todayCostUsd, cc)}</strong> / 日预算{' '}
+                      {displayCost(settings.daily_budget_usd, cc)}
+                    </span>
+                    <span>
+                      {((budgetSummary.todayCostUsd / settings.daily_budget_usd) * 100).toFixed(1)}%
+                    </span>
+                  </div>
+                  <div className="budget-bar-track">
+                    <div
+                      className={`budget-bar-fill ${
+                        budgetSummary.todayCostUsd >= settings.daily_budget_usd
+                          ? 'danger'
+                          : budgetSummary.todayCostUsd >= settings.daily_budget_usd * 0.8
+                            ? 'warn'
+                            : ''
+                      }`}
+                      style={{
+                        width: `${Math.min(
+                          100,
+                          (budgetSummary.todayCostUsd / settings.daily_budget_usd) * 100,
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="panel" style={{ padding: '11px 16px' }}>
+              <div className="row" style={{ justifyContent: 'space-between' }}>
+                <span className="muted" style={{ fontSize: 13 }}>
+                  💡 本月累计费用 <strong>{displayCost(budgetSummary.monthCostUsd, cc)}</strong>
+                  （预计月底 {displayCost(budgetSummary.projectedMonthUsd, cc)}）。可设置日/月预算以开启水位预警。
+                </span>
+                <button className="btn" style={{ padding: '3px 10px', fontSize: 12 }} onClick={onOpenSettings}>
+                  设置预算
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* ── 主趋势图（点击柱子下钻单日抽屉） ── */}
           <div className="panel">
             <div className="panel-head">
-              <h3>{isToday ? '今日 24 小时用量' : `${rangeLabel}用量趋势`}</h3>
-              <div className="seg seg-sm">
-                <button
-                  className={`seg-btn ${effectiveTrendMode === 'overview' ? 'active' : ''}`}
-                  onClick={() => setTrendMode('overview')}
-                >
-                  Token + 费用
-                </button>
-                {!isToday && (
+              <div>
+                <h3>{isSingleDay ? `${rangeLabel} 24 小时用量` : `${rangeLabel}用量趋势`}</h3>
+                {!isSingleDay && (
+                  <span className="muted" style={{ fontSize: 12 }}>
+                    点击任意日期柱子可滑出「单日剖析抽屉」查看小时曲线与明细
+                  </span>
+                )}
+              </div>
+              <div className="panel-tools">
+                {!isSingleDay && effectiveTrendMode === 'overview' && (vd.insights.previous_trend?.length ?? 0) > 0 && (
                   <button
-                    className={`seg-btn ${effectiveTrendMode === 'breakdown' ? 'active' : ''}`}
-                    onClick={() => setTrendMode('breakdown')}
+                    className={`src-chip ${comparePrev ? 'active' : ''}`}
+                    style={{ height: 28, fontSize: 12 }}
+                    onClick={() => setComparePrev((v) => !v)}
+                    title="在趋势图上叠加显示上一等长周期的每日 Token 虚线"
                   >
-                    构成堆叠
+                    {comparePrev ? '✓ 已叠加上周期' : '+ 对比上周期'}
                   </button>
                 )}
-                <button
-                  className={`seg-btn ${effectiveTrendMode === 'calls' ? 'active' : ''}`}
-                  onClick={() => setTrendMode('calls')}
-                >
-                  调用次数
-                </button>
+                <div className="seg seg-sm">
+                  <button
+                    className={`seg-btn ${effectiveTrendMode === 'overview' ? 'active' : ''}`}
+                    onClick={() => setTrendMode('overview')}
+                  >
+                    Token + 费用
+                  </button>
+                  {!isSingleDay && (
+                    <button
+                      className={`seg-btn ${effectiveTrendMode === 'breakdown' ? 'active' : ''}`}
+                      onClick={() => setTrendMode('breakdown')}
+                    >
+                      构成堆叠
+                    </button>
+                  )}
+                  <button
+                    className={`seg-btn ${effectiveTrendMode === 'calls' ? 'active' : ''}`}
+                    onClick={() => setTrendMode('calls')}
+                  >
+                    调用次数
+                  </button>
+                </div>
               </div>
             </div>
-            {isToday && vd.hourly.length === 0 && (
-              <p className="muted">今日暂无上报——把程序里的调用 POST 到收集地址即可自动点亮此图</p>
-            )}
-            <Chart option={trendOption} height={260} />
+            <Chart
+              option={trendOption}
+              height={265}
+              onEvents={!isSingleDay ? { click: handleTrendClick } : undefined}
+            />
           </div>
 
-          {/* ── 结构与多维分布分析（双栏） ── */}
+          {/* ── 双栏核心分布 ── */}
           <div className="dash-analytics-grid">
-            {/* 左：Token 构成环形图 + 效率指标 */}
             <div className="panel">
               <div className="panel-head">
                 <h3>Token 结构与效率</h3>
-                <span className="muted" style={{ fontSize: 12 }}>
-                  {rangeLabel}
-                </span>
+                <button
+                  className="btn"
+                  style={{ padding: '2px 9px', fontSize: 12 }}
+                  onClick={() => onChangeView?.('cost')}
+                >
+                  深度成本分析 →
+                </button>
               </div>
               {metrics.total === 0 ? (
                 <p className="muted">暂无数据</p>
@@ -833,10 +1367,14 @@ export default function Dashboard() {
               </div>
             </div>
 
-            {/* 右：多维占比环形图（模型 / 软件 / 厂商 / 项目 × Token / 费用 / 次数） */}
             <div className="panel">
               <div className="panel-head">
-                <h3>多维占比分布</h3>
+                <div>
+                  <h3>多维占比分布</h3>
+                  <span className="muted" style={{ fontSize: 11.5 }}>
+                    点击扇区可直接联动筛选
+                  </span>
+                </div>
                 <div className="panel-tools">
                   <div className="seg seg-sm">
                     {DIM_OPTIONS.map((d) => (
@@ -868,123 +1406,17 @@ export default function Dashboard() {
                 <Chart
                   option={distPieOption}
                   height={280}
-                  onEvents={distDim === 'source' ? { click: handleDistPieClick } : undefined}
+                  onEvents={{ click: handleDistPieClick }}
                 />
               )}
             </div>
           </div>
 
-          {/* ── 使用日历点状图（按月查看每天使用强度） ── */}
-          <CalendarHeatmap
-            data={vd.dailyAll}
-            cc={cc}
-            sourceTitle={source ? sourceLabel(source) : ''}
-          />
-
-          {/* ── 按时段 7×24 热力图（周一~周日 × 0~23 时） ── */}
-          <WeekdayHourHeatmap data={vd.hourly} cc={cc} rangeLabel={rangeLabel} />
-
-          {/* ── 多维用量排行（模型 / 软件 / 厂商 / 项目） ── */}
-          <div className="panel">
-            <div className="panel-head">
-              <h3>
-                {rankDim === 'source' && source
-                  ? `${sourceLabel(source)} 用量`
-                  : `按${DIM_OPTIONS.find((d) => d.key === rankDim)?.label ?? ''}排行`}
-                <span className="rank-head-meta">（{rangeLabel}）</span>
-              </h3>
-              <div className="panel-tools">
-                <div className="seg seg-sm">
-                  {DIM_OPTIONS.map((d) => (
-                    <button
-                      key={d.key}
-                      className={`seg-btn ${rankDim === d.key ? 'active' : ''}`}
-                      onClick={() => setRankDim(d.key)}
-                    >
-                      {d.label}
-                    </button>
-                  ))}
-                </div>
-                <div className="seg seg-sm">
-                  {METRIC_OPTIONS.map((m) => (
-                    <button
-                      key={m.key}
-                      className={`seg-btn ${rankMetric === m.key ? 'active' : ''}`}
-                      onClick={() => setRankMetric(m.key)}
-                    >
-                      按{m.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </div>
-            {rankRows.length === 0 ? (
-              <p className="muted">
-                {rankDim === 'source' && source
-                  ? `${sourceLabel(source)} 在「${rangeLabel}」范围内没有记录 —— 数据可能仍在，试试切换到「全部」时间段。`
-                  : '暂无数据'}
-              </p>
-            ) : (
-              <div className="rank-list">
-                {rankRows.map((item) => {
-                  const val = metricVal(item, rankMetric)
-                  const pct = rankTotal > 0 ? (val / rankTotal) * 100 : 0
-                  const barPct = (val / rankMax) * 100
-                  const clickable = rankDim === 'source'
-                  return (
-                    <div
-                      className="rank-row"
-                      key={item.key}
-                      onClick={
-                        clickable ? () => setSource(source === item.key ? '' : item.key) : undefined
-                      }
-                      style={clickable ? { cursor: 'pointer' } : undefined}
-                      title={
-                        clickable
-                          ? '点击筛选该来源'
-                          : rankDim === 'project'
-                            ? item.key
-                            : undefined
-                      }
-                    >
-                      <div className="rank-head">
-                        <span className="rank-name">
-                          {bucketDisplayName(rankDim, item.key)}
-                          {clickable && source === item.key && <span className="tag">筛选中</span>}
-                        </span>
-                        <span className="rank-num">
-                          {rankMetric === 'cost'
-                            ? displayCost(item.cost_usd, cc)
-                            : rankMetric === 'calls'
-                              ? `${item.record_count} 次`
-                              : fmtTokens(item.total_tokens)}
-                          <em>
-                            {pct.toFixed(1)}%
-                            {rankMetric !== 'cost' && ` · ${displayCost(item.cost_usd, cc)}`}
-                            {rankMetric === 'cost' && ` · ${fmtTokens(item.total_tokens)}`}
-                          </em>
-                        </span>
-                      </div>
-                      <div className="rank-bar-bg">
-                        <div className="rank-bar" style={{ width: `${Math.max(barPct, 0.5)}%` }} />
-                      </div>
-                      <div className="rank-foot">
-                        {item.record_count} 次记录
-                        {item.record_count > 0 &&
-                          ` · 均 ${fmtTokens(Math.round(item.total_tokens / item.record_count))} Token/次`}
-                      </div>
-                    </div>
-                  )
-                })}
-              </div>
-            )}
-          </div>
-
           {/* ── 最近检测实时流 ── */}
           <div className="panel">
-            <h3>最近检测到（自动刷新）</h3>
+            <h3>最近检测到（每 5 秒自动刷新）</h3>
             {vd.recent.length === 0 ? (
-              <p className="muted">还没有记录。到「上报」页测试，或在本机程序调用后把用量 POST 到收集地址。</p>
+              <p className="muted">还没有记录。开始使用任意已支持客户端，或到「采集与上报」页测试。</p>
             ) : (
               <table className="data-table recent-table">
                 <tbody>
@@ -1015,160 +1447,376 @@ export default function Dashboard() {
               </table>
             )}
           </div>
+        </>
+      )}
 
-          {/* ── 自动检测通道状态 ── */}
+      {vd && view === 'cost' && (
+        <>
+          {/* ── 缓存省钱审计 & 费用口径透明度 ── */}
           <div className="panel">
-            <h3>自动检测通道</h3>
-            <div className="muted" style={{ marginBottom: 8 }}>
-              零配置：应用启动后每 3 秒增量读取本地用量文件并自动入库，重启不会重复计数。
+            <div className="panel-head">
+              <h3>缓存省钱审计与计费口径</h3>
+              <span className="muted" style={{ fontSize: 12 }}>
+                基于当前模型单价库计算缓存折扣收益
+              </span>
             </div>
-            <p className={vd.ccStatus?.started ? 'ok-text' : 'warn-text'}>
-              {vd.ccStatus?.started ? '✓' : '✗'} <strong>Claude Code</strong>{' '}
-              {vd.ccStatus?.started ? (
-                <>
-                  运行中 · <code>{vd.ccStatus.claude_home}\projects\**\*.jsonl</code>
-                </>
-              ) : (
-                <>未启动{vd.ccStatus?.error ? ` · ${vd.ccStatus.error}` : ''}</>
-              )}
-            </p>
-            <p className={vd.cxStatus?.started ? 'ok-text' : 'warn-text'}>
-              {vd.cxStatus?.started ? '✓' : '✗'} <strong>Codex</strong>{' '}
-              {vd.cxStatus?.started ? (
-                <>
-                  运行中 · <code>{vd.cxStatus.codex_home}\sessions\**\rollout-*.jsonl</code>
-                </>
-              ) : (
-                <>未启动{vd.cxStatus?.error ? ` · ${vd.cxStatus.error}` : ''}</>
-              )}
-            </p>
-            <p className={vd.wbStatus?.started ? 'ok-text' : 'warn-text'}>
-              {vd.wbStatus?.started ? '✓' : '✗'} <strong>WorkBuddy</strong>{' '}
-              {vd.wbStatus?.started ? (
-                <>
-                  运行中 · <code>{vd.wbStatus.workbuddy_home}\projects\**\*.jsonl</code>
-                </>
-              ) : (
-                <>未启动{vd.wbStatus?.error ? ` · ${vd.wbStatus.error}` : ''}</>
-              )}
-            </p>
-            <p className={hmReady ? 'ok-text' : 'warn-text'}>
-              {hmReady ? '✓' : '⚠'} <strong>Hermes Agent</strong>{' '}
-              {hmReady ? (
-                <>
-                  运行中 · <code>{vd.hmStatus?.state_db}</code>
-                  <span className="muted">（累计计数取增量，含 profiles/*）</span>
-                </>
-              ) : vd.hmStatus?.started ? (
-                <>
-                  {vd.hmStatus?.error ?? '未找到 state.db'}
-                  <span className="muted">
-                    （免安装版：先启动 Hermes 即会自动识别，或在「设置 → Hermes Agent 数据目录」固化路径）
-                  </span>
-                </>
-              ) : (
-                <>未启动{vd.hmStatus?.error ? ` · ${vd.hmStatus.error}` : ''}</>
-              )}
-            </p>
-            <p className={miReady ? 'ok-text' : 'warn-text'}>
-              {miReady ? '✓' : '✗'} <strong>MiMo Code</strong>{' '}
-              {miReady ? (
-                <>
-                  运行中 · <code>{vd.miStatus?.db_path}</code>
-                  <span className="muted">（读取 assistant 消息的 tokens）</span>
-                </>
-              ) : (
-                <>未启动{vd.miStatus?.error ? ` · ${vd.miStatus.error}` : ''}</>
-              )}
-            </p>
-            <p className={zcReady ? 'ok-text' : 'warn-text'}>
-              {zcReady ? '✓' : '✗'} <strong>ZCode</strong>{' '}
-              {zcReady ? (
-                <>
-                  运行中 · <code>{vd.zcStatus?.db_path}</code>
-                  <span className="muted">（读取 model_usage，含重试）</span>
-                </>
-              ) : (
-                <>未启动{vd.zcStatus?.error ? ` · ${vd.zcStatus.error}` : ''}</>
-              )}
-            </p>
-            <p className={dbAgentReady || dbLocalReady || dbProxyReady ? 'ok-text' : 'warn-text'}>
-              {dbAgentReady || dbLocalReady || dbProxyReady ? '✓' : '⚠'} <strong>豆包 (Doubao / 火山方舟)</strong>{' '}
-              {dbAgentReady ? (
-                <>
-                  运行中 · <code>{vd.dbStatus?.doubao_home}</code>
-                  <span className="muted">
-                    （已发现 {vd.dbStatus?.agent_sessions ?? 0} 个 Agent 编程会话轨迹，增量正文估算 + 火山方舟代理{' '}
-                    {vd.status?.base_url ?? 'http://127.0.0.1:8765'}/doubao）
-                  </span>
-                </>
-              ) : dbLocalReady ? (
-                <>
-                  运行中 · <code>{vd.dbStatus?.doubao_home}</code>
-                  <span className="muted">（本地 JSONL + 火山方舟代理 {vd.status?.base_url ?? 'http://127.0.0.1:8765'}/doubao）</span>
-                </>
-              ) : dbProxyReady ? (
-                <>
-                  代理就绪 · <code>{vd.status?.base_url ?? 'http://127.0.0.1:8765'}/doubao</code>
-                  <span className="muted">
-                    {vd.dbStatus?.desktop_detected
-                      ? '（已检测到豆包桌面端，普通聊天库已加密；使用 Agent 编程模式或火山方舟代理会自动入账）'
-                      : '（把火山方舟 base_url 指向该地址即可自动统计）'}
-                  </span>
-                </>
-              ) : (
-                <>未就绪{vd.dbStatus?.error ? ` · ${vd.dbStatus.error}` : ''}</>
-              )}
-            </p>
-            <p className={agReady ? 'ok-text' : 'warn-text'}>
-              {agReady ? '✓' : '✗'} <strong>Antigravity</strong>{' '}
-              {agReady ? (
-                <>
-                  运行中 · <code>{vd.agStatus?.home}\brain</code>
-                  <span className="muted">（已发现 {vd.agStatus?.transcript_count ?? 0} 个会话 transcript.jsonl）</span>
-                </>
-              ) : (
-                <>未启动{vd.agStatus?.error ? ` · ${vd.agStatus.error}` : ''}</>
-              )}
-            </p>
-            <p className={qdReady ? 'ok-text' : 'warn-text'}>
-              {qdReady ? '✓' : '✗'} <strong>Qoder</strong>{' '}
-              {qdReady ? (
-                <>
-                  运行中 · <code>{vd.qdStatus?.db_path || vd.qdStatus?.home}</code>
-                </>
-              ) : (
-                <>未启动{vd.qdStatus?.error ? ` · ${vd.qdStatus.error}` : ''}</>
-              )}
-            </p>
-            <p className={trReady ? 'ok-text' : 'warn-text'}>
-              {trReady ? '✓' : '✗'} <strong>Trae</strong>{' '}
-              {trReady ? (
-                <>
-                  已检测到安装 · <code>{vd.trStatus?.db_path || vd.trStatus?.home}</code>
-                  <span className="muted">
-                    （Trae 本地 ai-agent 数据库与日志已加密不含明文 Token；自定义模型可填代理 {vd.status?.base_url ?? 'http://127.0.0.1:8765'}）
-                  </span>
-                </>
-              ) : (
-                <>未启动{vd.trStatus?.error ? ` · ${vd.trStatus.error}` : ''}</>
-              )}
-            </p>
-            <p className={cuReady ? 'ok-text' : 'warn-text'}>
-              {cuReady ? '✓' : '✗'} <strong>Cursor</strong>{' '}
-              {cuReady ? (
-                <>
-                  运行中 · <code>{vd.cuStatus?.db_path || vd.cuStatus?.home}</code>
-                </>
-              ) : (
-                <>未启动{vd.cuStatus?.error ? ` · ${vd.cuStatus.error}` : ''}</>
-              )}
-            </p>
+            <div className="savings-banner">
+              <div className="savings-box highlight">
+                <div className="stat-label">缓存命中累计节省</div>
+                <div className="savings-val">{displayCost(vd.insights.cache_savings_usd, cc)}</div>
+                <div className="stat-hint">
+                  若无缓存预计需多付此金额
+                </div>
+              </div>
+              <div className="savings-box">
+                <div className="stat-label">{rangeLabel}实际 / 估算总费用</div>
+                <div className="savings-val">{displayCost(o?.cost_usd, cc)}</div>
+                <div className="stat-hint">
+                  有效缓存占比 {metrics.cacheRate !== null ? `${metrics.cacheRate.toFixed(1)}%` : '-'}
+                </div>
+              </div>
+              <div className="savings-box">
+                <div className="stat-label">平均每百万 Token 综合单价</div>
+                <div className="savings-val">
+                  {metrics.total > 0 && o?.cost_usd !== null && o?.cost_usd !== undefined
+                    ? displayCost((o.cost_usd / metrics.total) * 1_000_000, cc)
+                    : '-'}
+                </div>
+                <div className="stat-hint">总费用 ÷ 总 Token × 1M</div>
+              </div>
+              <div className="savings-box">
+                <div className="stat-label">未缓存输入 / 缓存命中</div>
+                <div className="savings-val" style={{ fontSize: 18 }}>
+                  {fmtTokens(metrics.uncached)} / {fmtTokens(metrics.cached)}
+                </div>
+                <div className="stat-hint">输出 {fmtTokens(metrics.completion)}</div>
+              </div>
+            </div>
+
+            {costSourceStats.totalRecs > 0 && (
+              <div style={{ marginTop: 14 }}>
+                <div className="muted" style={{ fontSize: 12, marginBottom: 6 }}>
+                  费用口径构成（共 {costSourceStats.totalRecs} 条记录）
+                </div>
+                <div className="cost-source-bar">
+                  {costSourceStats.items.map((item) => (
+                    <div
+                      key={item.cost_source}
+                      style={{
+                        width: `${Math.max(item.pct, 1)}%`,
+                        background: item.color,
+                      }}
+                      title={`${item.label}: ${item.record_count} 条 (${item.pct.toFixed(1)}%)`}
+                    />
+                  ))}
+                </div>
+                <div className="cost-source-legend">
+                  {costSourceStats.items.map((item) => (
+                    <span key={item.cost_source}>
+                      <span className="cs-dot" style={{ background: item.color }} />
+                      {item.label}：{item.record_count} 条 ({item.pct.toFixed(1)}%)
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* ── What-If 模型替换费用模拟器 ── */}
+          <ModelCostSimulator
+            prices={prices}
+            uncachedTokens={metrics.uncached}
+            cachedTokens={metrics.cached}
+            completionTokens={metrics.completion}
+            actualCostUsd={o?.cost_usd ?? null}
+            cc={cc}
+          />
+
+          {/* ── Token 流向桑基图 ── */}
+          <TokenFlowSankey
+            links={vd.insights.flow_links}
+            cc={cc}
+            onSelectSource={(s) => setSource((prev) => (prev === s ? '' : s))}
+            onSelectModel={(m) => setModelFilter((prev) => (prev === m ? '' : m))}
+          />
+
+          {/* ── 模型性价比象限 + 缓存命中率对比 ── */}
+          <div className="dash-analytics-grid">
+            <ModelEfficiencyScatter
+              models={vd.dash.by_model}
+              cc={cc}
+              onSelectModel={(m) => setModelFilter((prev) => (prev === m ? '' : m))}
+            />
+            <CacheRateComparison
+              buckets={cacheDim === 'source' ? panelSources : vd.dash.by_model}
+              dim={cacheDim}
+              onToggleDim={setCacheDim}
+            />
           </div>
         </>
       )}
-      {!vd && !error && <p className="loading">加载中…</p>}
+
+      {vd && view === 'sessions' && (
+        <>
+          {/* ── 高消耗会话 Top 20（点击查看上下文膨胀曲线） ── */}
+          <div className="panel">
+            <div className="panel-head">
+              <div>
+                <h3>高消耗会话 Top 20 & 上下文膨胀诊断</h3>
+                <span className="muted" style={{ fontSize: 12 }}>
+                  点击任意会话行滑出「逐轮上下文膨胀曲线」，快速定位长对话滚雪球元凶
+                </span>
+              </div>
+            </div>
+            {vd.insights.top_sessions.length === 0 ? (
+              <p className="muted">当前筛选下暂无带 session_id 的会话记录</p>
+            ) : (
+              <div style={{ overflowX: 'auto' }}>
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>会话 ID</th>
+                      <th>软件</th>
+                      <th>模型</th>
+                      <th>项目</th>
+                      <th className="num">轮数</th>
+                      <th className="num">单轮峰值输入</th>
+                      <th className="num">总 Token</th>
+                      <th className="num">缓存率</th>
+                      <th className="num">费用</th>
+                      <th>最近活跃</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {vd.insights.top_sessions.map((s) => {
+                      const cRate =
+                        s.prompt_tokens > 0
+                          ? (Math.min(s.cached_tokens, s.prompt_tokens) / s.prompt_tokens) * 100
+                          : 0
+                      const bloated = s.max_single_prompt >= 100_000
+                      return (
+                        <tr
+                          key={`${s.source}:${s.session_id}`}
+                          className="session-row"
+                          onClick={() => setDrawer({ kind: 'session', session: s })}
+                        >
+                          <td className="session-id-cell" title={s.session_id}>
+                            {s.session_id}
+                          </td>
+                          <td>
+                            <span className="tag">{sourceShort(s.source)}</span>
+                          </td>
+                          <td>{s.model_name}</td>
+                          <td title={s.project}>{s.project ? shortProjectName(s.project) : '-'}</td>
+                          <td className="num">{s.turns}</td>
+                          <td className="num">
+                            {fmtTokens(s.max_single_prompt)}
+                            {bloated && <span className="bloat-tag">高膨胀</span>}
+                          </td>
+                          <td className="num">
+                            <strong>{fmtTokens(s.total_tokens)}</strong>
+                          </td>
+                          <td className="num">{cRate.toFixed(0)}%</td>
+                          <td className="num">{displayCost(s.cost_usd, cc)}</td>
+                          <td className="num">{fmtDate(s.last_at)}</td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {/* ── 多维用量排行 ── */}
+          <div className="panel">
+            <div className="panel-head">
+              <h3>
+                按{DIM_OPTIONS.find((d) => d.key === rankDim)?.label ?? ''}排行
+                <span className="rank-head-meta">（{rangeLabel}）</span>
+              </h3>
+              <div className="panel-tools">
+                <div className="seg seg-sm">
+                  {DIM_OPTIONS.map((d) => (
+                    <button
+                      key={d.key}
+                      className={`seg-btn ${rankDim === d.key ? 'active' : ''}`}
+                      onClick={() => setRankDim(d.key)}
+                    >
+                      {d.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="seg seg-sm">
+                  {METRIC_OPTIONS.map((m) => (
+                    <button
+                      key={m.key}
+                      className={`seg-btn ${rankMetric === m.key ? 'active' : ''}`}
+                      onClick={() => setRankMetric(m.key)}
+                    >
+                      按{m.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+            {rankRows.length === 0 ? (
+              <p className="muted">当前筛选下暂无排行数据</p>
+            ) : (
+              <div className="rank-list">
+                {rankRows.map((item) => {
+                  const val = metricVal(item, rankMetric)
+                  const pct = rankTotal > 0 ? (val / rankTotal) * 100 : 0
+                  const barPct = (val / rankMax) * 100
+                  const clickable =
+                    (rankDim === 'source' || rankDim === 'model' || rankDim === 'project') &&
+                    item.key !== '(未标注)'
+                  const onClickRow = () => {
+                    if (!clickable) return
+                    if (rankDim === 'source') setSource(source === item.key ? '' : item.key)
+                    if (rankDim === 'model') setModelFilter(modelFilter === item.key ? '' : item.key)
+                    if (rankDim === 'project') setProjectFilter(projectFilter === item.key ? '' : item.key)
+                  }
+                  const cRate =
+                    item.prompt_tokens > 0
+                      ? (Math.min(item.cached_tokens, item.prompt_tokens) / item.prompt_tokens) * 100
+                      : null
+                  return (
+                    <div
+                      className="rank-row"
+                      key={item.key}
+                      onClick={onClickRow}
+                      style={clickable ? { cursor: 'pointer' } : undefined}
+                      title={clickable ? '点击联动筛选该项' : item.key}
+                    >
+                      <div className="rank-head">
+                        <span className="rank-name">{bucketDisplayName(rankDim, item.key)}</span>
+                        <span className="rank-num">
+                          {rankMetric === 'cost'
+                            ? displayCost(item.cost_usd, cc)
+                            : rankMetric === 'calls'
+                              ? `${item.record_count} 次`
+                              : fmtTokens(item.total_tokens)}
+                          <em>
+                            {pct.toFixed(1)}%
+                            {rankMetric !== 'cost' && ` · ${displayCost(item.cost_usd, cc)}`}
+                            {rankMetric === 'cost' && ` · ${fmtTokens(item.total_tokens)}`}
+                          </em>
+                        </span>
+                      </div>
+                      <div className="rank-bar-bg">
+                        <div className="rank-bar" style={{ width: `${Math.max(barPct, 0.5)}%` }} />
+                      </div>
+                      <div className="rank-foot">
+                        {item.record_count} 次调用
+                        {item.record_count > 0 &&
+                          ` · 均 ${fmtTokens(Math.round(item.total_tokens / item.record_count))} Token/次`}
+                        {cRate !== null && ` · 缓存 ${cRate.toFixed(1)}%`}
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+        </>
+      )}
+
+      {vd && view === 'patterns' && (
+        <>
+          {/* ── 工作日 vs 周末对比 ── */}
+          <div className="panel">
+            <div className="panel-head">
+              <h3>工作日 vs 周末用量规律</h3>
+              <span className="muted" style={{ fontSize: 12 }}>
+                基于「{rangeLabel}」内有记录的日期统计
+              </span>
+            </div>
+            <div className="savings-banner">
+              <div className="savings-box">
+                <div className="stat-label">工作日日均 Token</div>
+                <div className="savings-val">{fmtTokens(weekdayVsWeekend.wdAvg)}</div>
+                <div className="stat-hint">
+                  活跃 {weekdayVsWeekend.wdDays} 天 · 占总量 {weekdayVsWeekend.wdShare.toFixed(1)}%
+                </div>
+              </div>
+              <div className="savings-box">
+                <div className="stat-label">周末日均 Token</div>
+                <div className="savings-val">{fmtTokens(weekdayVsWeekend.weAvg)}</div>
+                <div className="stat-hint">
+                  活跃 {weekdayVsWeekend.weDays} 天 · 占总量 {weekdayVsWeekend.weShare.toFixed(1)}%
+                </div>
+              </div>
+              <div className="savings-box">
+                <div className="stat-label">工作日 / 周末强度比</div>
+                <div className="savings-val">
+                  {weekdayVsWeekend.weAvg > 0
+                    ? `${(weekdayVsWeekend.wdAvg / weekdayVsWeekend.weAvg).toFixed(2)}×`
+                    : weekdayVsWeekend.wdAvg > 0
+                      ? '纯工作日'
+                      : '-'}
+                </div>
+                <div className="stat-hint">日均 Token 对比</div>
+              </div>
+            </div>
+          </div>
+
+          {/* ── 使用日历点状图 ── */}
+          <CalendarHeatmap
+            data={vd.dailyAll}
+            cc={cc}
+            sourceTitle={source ? sourceLabel(source) : ''}
+          />
+
+          {/* ── 7×24 时段热力图 ── */}
+          <WeekdayHourHeatmap data={vd.hourly} cc={cc} rangeLabel={rangeLabel} />
+        </>
+      )}
+
+      {/* ── 右侧下钻抽屉（单日剖析 / 会话膨胀 / 通道状态） ── */}
+      <DrilldownDrawer
+        drawer={drawer}
+        cc={cc}
+        channels={{
+          status: vd?.status ?? null,
+          ccStatus: vd?.ccStatus ?? null,
+          cxStatus: vd?.cxStatus ?? null,
+          wbStatus: vd?.wbStatus ?? null,
+          hmStatus: vd?.hmStatus ?? null,
+          miStatus: vd?.miStatus ?? null,
+          zcStatus: vd?.zcStatus ?? null,
+          dbStatus: vd?.dbStatus ?? null,
+          agStatus: vd?.agStatus ?? null,
+          qdStatus: vd?.qdStatus ?? null,
+          trStatus: vd?.trStatus ?? null,
+          cuStatus: vd?.cuStatus ?? null,
+        }}
+        onClose={() => setDrawer(null)}
+      />
+
+      {/* ── 周报 / 月报卡片生成与导出弹窗 ── */}
+      <ReportModal
+        open={reportOpen}
+        baseFilter={buildFilter(filterStateRef.current)}
+        currentLabel={rangeLabel}
+        dailyAll={vd?.dailyAll ?? []}
+        cc={cc}
+        onClose={() => setReportOpen(false)}
+      />
     </div>
+  )
+}
+
+function DeltaBadge({ value }: { value: number | null }) {
+  if (value === null) return null
+  if (Math.abs(value) < 0.5) {
+    return <span className="delta-badge flat">≈ 0%</span>
+  }
+  const up = value > 0
+  return (
+    <span className={`delta-badge ${up ? 'up' : 'down'}`} title="较上一等长周期环比">
+      {up ? '▲' : '▼'} {Math.abs(value).toFixed(1)}%
+    </span>
   )
 }
 

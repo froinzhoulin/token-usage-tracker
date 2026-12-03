@@ -31,3 +31,9 @@ pub fn export_data(
 pub fn write_text_file(path: String, content: String) -> Result<(), String> {
     std::fs::write(&path, content.as_bytes()).map_err(|e| format!("写入失败: {e}"))
 }
+
+/// 把二进制内容(如 PNG 报告卡片)写入指定路径。
+#[tauri::command]
+pub fn write_binary_file(path: String, bytes: Vec<u8>) -> Result<(), String> {
+    std::fs::write(&path, &bytes).map_err(|e| format!("写入失败: {e}"))
+}

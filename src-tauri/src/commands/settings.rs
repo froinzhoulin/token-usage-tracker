@@ -14,6 +14,19 @@ pub struct SettingsView {
     /// Hermes Agent 数据目录(留空 = 自动探测, 含运行中的免安装版)
     #[serde(default)]
     pub hermes_home: String,
+    /// 月度预算(USD 口径; None = 未设置)
+    #[serde(default)]
+    pub monthly_budget_usd: Option<f64>,
+    /// 日预算(USD 口径; None = 未设置)
+    #[serde(default)]
+    pub daily_budget_usd: Option<f64>,
+    /// 界面主题: system | light | dark
+    #[serde(default = "default_theme")]
+    pub theme: String,
+}
+
+fn default_theme() -> String {
+    "system".to_string()
 }
 
 #[tauri::command]
@@ -24,6 +37,18 @@ pub fn get_settings(db: State<'_, Db>) -> Result<SettingsView, String> {
         .flatten()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "https://api.deepseek.com".to_string());
+    let parse_opt_f64 = |key: &str| -> Option<f64> {
+        read_setting(&conn, key)
+            .ok()
+            .flatten()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| *v > 0.0 && v.is_finite())
+    };
+    let theme = read_setting(&conn, "theme")
+        .ok()
+        .flatten()
+        .filter(|s| matches!(s.as_str(), "system" | "light" | "dark"))
+        .unwrap_or_else(default_theme);
     read_setting(&conn, "display_currency")
         .map(|c| SettingsView {
             display_currency: c.unwrap_or_else(|| "CNY".into()),
@@ -37,6 +62,9 @@ pub fn get_settings(db: State<'_, Db>) -> Result<SettingsView, String> {
                 .ok()
                 .flatten()
                 .unwrap_or_default(),
+            monthly_budget_usd: parse_opt_f64("monthly_budget_usd"),
+            daily_budget_usd: parse_opt_f64("daily_budget_usd"),
+            theme,
         })
         .map_err(|e| e.to_string())
 }
@@ -55,6 +83,23 @@ pub fn set_settings(db: State<'_, Db>, s: SettingsView) -> Result<(), String> {
     }
     // 空字符串 = 恢复自动探测
     write_setting(&conn, "hermes_home", s.hermes_home.trim()).map_err(|e| e.to_string())?;
+    let m_budget = s
+        .monthly_budget_usd
+        .filter(|v| *v > 0.0 && v.is_finite())
+        .map(|v| format!("{v:.6}"))
+        .unwrap_or_default();
+    let d_budget = s
+        .daily_budget_usd
+        .filter(|v| *v > 0.0 && v.is_finite())
+        .map(|v| format!("{v:.6}"))
+        .unwrap_or_default();
+    write_setting(&conn, "monthly_budget_usd", &m_budget).map_err(|e| e.to_string())?;
+    write_setting(&conn, "daily_budget_usd", &d_budget).map_err(|e| e.to_string())?;
+    let theme = match s.theme.as_str() {
+        "light" | "dark" | "system" => s.theme.as_str(),
+        _ => "system",
+    };
+    write_setting(&conn, "theme", theme).map_err(|e| e.to_string())?;
     Ok(())
 }
 

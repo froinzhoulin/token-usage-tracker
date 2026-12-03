@@ -40,6 +40,9 @@ export default function Records() {
     usd_cny_rate: 7.1,
     collector_upstream: 'https://api.deepseek.com',
     hermes_home: '',
+    monthly_budget_usd: null,
+    daily_budget_usd: null,
+    theme: 'system',
   })
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)

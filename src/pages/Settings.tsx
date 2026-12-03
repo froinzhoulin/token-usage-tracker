@@ -9,6 +9,7 @@ import {
   pickDirectory,
   pickOpenPath,
   pickSavePath,
+  recomputeMissingCosts,
   restoreDb,
   setSettings,
   upsertCustomPrice,
@@ -18,6 +19,7 @@ import {
   type SettingsView,
 } from '../api/client'
 import { fmtCostNumber } from '../utils/format'
+import { applyTheme, type ThemeMode } from '../utils/theme'
 
 export default function SettingsPage() {
   const [settings, setSettingsState] = useState<SettingsView>({
@@ -25,7 +27,12 @@ export default function SettingsPage() {
     usd_cny_rate: 7.1,
     collector_upstream: 'https://api.deepseek.com',
     hermes_home: '',
+    monthly_budget_usd: null,
+    daily_budget_usd: null,
+    theme: 'system',
   })
+  const [monthlyInput, setMonthlyInput] = useState('')
+  const [dailyInput, setDailyInput] = useState('')
   const [prices, setPrices] = useState<ModelPrice[]>([])
   const [hmInfo, setHmInfo] = useState<HermesWatcherInfo | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -65,7 +72,18 @@ export default function SettingsPage() {
   }
 
   useEffect(() => {
-    getSettings().then(setSettingsState).catch((e) => flash(String(e), true))
+    getSettings()
+      .then((s) => {
+        setSettingsState(s)
+        const rate = s.display_currency === 'USD' ? 1 : s.usd_cny_rate
+        setMonthlyInput(
+          s.monthly_budget_usd ? (s.monthly_budget_usd * rate).toFixed(2) : '',
+        )
+        setDailyInput(
+          s.daily_budget_usd ? (s.daily_budget_usd * rate).toFixed(2) : '',
+        )
+      })
+      .catch((e) => flash(String(e), true))
     listPrices().then(setPrices).catch((e) => flash(String(e), true))
     hermesStatus().then(setHmInfo).catch(() => {})
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -73,7 +91,19 @@ export default function SettingsPage() {
 
   async function saveSettings() {
     try {
-      await setSettings(settings)
+      const rate = settings.display_currency === 'USD' ? 1 : settings.usd_cny_rate || 7.1
+      const mVal = Number(monthlyInput)
+      const dVal = Number(dailyInput)
+      const payload: SettingsView = {
+        ...settings,
+        monthly_budget_usd:
+          monthlyInput.trim() && !Number.isNaN(mVal) && mVal > 0 ? mVal / rate : null,
+        daily_budget_usd:
+          dailyInput.trim() && !Number.isNaN(dVal) && dVal > 0 ? dVal / rate : null,
+      }
+      await setSettings(payload)
+      setSettingsState(payload)
+      applyTheme(payload.theme as ThemeMode)
       // 保存后立刻回读生效状态: Hermes 检测器每轮都重新读设置, 无需重启
       hermesStatus().then(setHmInfo).catch(() => {})
       flash('设置已保存')
@@ -242,6 +272,58 @@ export default function SettingsPage() {
       </div>
 
       <div className="panel">
+        <h3>预算水位与外观主题</h3>
+        <div className="row" style={{ gap: 14 }}>
+          <label>
+            月度预算（{settings.display_currency}）
+            <input
+              type="number"
+              min="0"
+              step="1"
+              placeholder="留空不限制"
+              value={monthlyInput}
+              onChange={(e) => setMonthlyInput(e.target.value)}
+              style={{ width: 120, marginLeft: 6 }}
+            />
+          </label>
+          <label>
+            日预算（{settings.display_currency}）
+            <input
+              type="number"
+              min="0"
+              step="0.5"
+              placeholder="留空不限制"
+              value={dailyInput}
+              onChange={(e) => setDailyInput(e.target.value)}
+              style={{ width: 120, marginLeft: 6 }}
+            />
+          </label>
+          <label>
+            界面主题
+            <select
+              value={settings.theme}
+              onChange={(e) => {
+                const next = e.target.value as ThemeMode
+                setSettingsState({ ...settings, theme: next })
+                applyTheme(next)
+              }}
+              style={{ marginLeft: 6 }}
+            >
+              <option value="system">跟随系统</option>
+              <option value="light">浅色模式</option>
+              <option value="dark">深色模式</option>
+            </select>
+          </label>
+          <button className="btn primary" onClick={saveSettings}>
+            保存设置
+          </button>
+        </div>
+        <p className="muted" style={{ marginTop: 6 }}>
+          设置月度或日度预算后，「总览仪表盘」会显示实时消耗水位条与月底预计花费预警。
+        </p>
+      </div>
+
+      <div className="panel">
         <h3>展示币种</h3>
         <div className="row">
           <select
@@ -272,7 +354,26 @@ export default function SettingsPage() {
       </div>
 
       <div className="panel">
-        <h3>模型单价库（USD / 百万 Token）</h3>
+        <div className="panel-head">
+          <h3>模型单价库（USD / 百万 Token）</h3>
+          <button
+            className="btn"
+            disabled={busy}
+            onClick={async () => {
+              try {
+                setBusy(true)
+                const n = await recomputeMissingCosts()
+                flash(n > 0 ? `已为 ${n} 条缺失费用的历史记录补算费用` : '所有匹配模型的记录均已有费用')
+              } catch (e) {
+                flash(String(e), true)
+              } finally {
+                setBusy(false)
+              }
+            }}
+          >
+            一键补算历史缺失费用
+          </button>
+        </div>
         <p className="muted">
           内置价格快照基于 2026-09 公开定价，可能随厂商调整；为“估算”费用所用，官方账单金额优先。可新增/覆盖自定义模型。
         </p>

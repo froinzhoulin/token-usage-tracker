@@ -117,6 +117,9 @@ export interface HourTrendPoint {
 
 export interface DistBucket {
   key: string
+  prompt_tokens: number
+  completion_tokens: number
+  cached_tokens: number
   total_tokens: number
   cost_usd: number | null
   record_count: number
@@ -133,6 +136,58 @@ export interface DashboardData {
   /** 历史全部来源(不限日期); 标签栏据此保持完整, 不随时间段变化 */
   sources_all: string[]
   known_models: string[]
+  known_projects: string[]
+}
+
+export interface CostSourceBucket {
+  cost_source: string
+  record_count: number
+  total_tokens: number
+  cost_usd: number | null
+}
+
+export interface FlowLink {
+  source_app: string
+  provider: string
+  model: string
+  total_tokens: number
+  cost_usd: number | null
+  record_count: number
+}
+
+export interface SessionStat {
+  session_id: string
+  source: string
+  model_name: string
+  project: string
+  turns: number
+  prompt_tokens: number
+  completion_tokens: number
+  cached_tokens: number
+  total_tokens: number
+  max_single_prompt: number
+  cost_usd: number | null
+  first_at: string
+  last_at: string
+}
+
+export interface SessionTurnPoint {
+  step: number
+  recorded_at: string
+  model_name: string
+  prompt_tokens: number
+  completion_tokens: number
+  cached_tokens: number
+  cost_usd: number | null
+}
+
+export interface AnalyticsInsights {
+  previous_overview: Overview | null
+  previous_trend: TrendPoint[]
+  cache_savings_usd: number
+  cost_sources: CostSourceBucket[]
+  flow_links: FlowLink[]
+  top_sessions: SessionStat[]
 }
 
 export interface ModelPrice {
@@ -152,6 +207,12 @@ export interface SettingsView {
   collector_upstream: string
   /** Hermes Agent 数据目录; 留空 = 自动探测(含运行中的免安装版) */
   hermes_home: string
+  /** 月度预算(USD 口径; null = 未设置) */
+  monthly_budget_usd: number | null
+  /** 日预算(USD 口径; null = 未设置) */
+  daily_budget_usd: number | null
+  /** 界面主题: system | light | dark */
+  theme: 'system' | 'light' | 'dark'
 }
 
 export interface CsvPreview {
@@ -198,7 +259,7 @@ async function call<R>(cmd: string, args: unknown, mock: () => R): Promise<R> {
 
 export const getHealth = (): Promise<HealthInfo> =>
   call('health', {}, () => ({
-    app_version: '0.5.0 (browser preview)',
+    app_version: '1.0.0 (browser preview)',
     db_path: null,
     db_ready: false,
     db_version: 0,
@@ -395,6 +456,15 @@ export const deleteRecord = (id: number): Promise<boolean> =>
 export const getDashboard = (filter: RecordFilter): Promise<DashboardData> =>
   call('dashboard', { filter }, () => emptyDashboard())
 
+export const getAnalyticsInsights = (filter: RecordFilter): Promise<AnalyticsInsights> =>
+  call('analytics_insights', { filter }, () => emptyAnalyticsInsights())
+
+export const getSessionTimeline = (
+  session_id: string,
+  source?: string | null,
+): Promise<SessionTurnPoint[]> =>
+  call('session_timeline', { sessionId: session_id, source: source ?? null }, () => [])
+
 export const getDailyTrend = (filter: RecordFilter): Promise<TrendPoint[]> =>
   call('usage_trend', { filter }, () => [])
 
@@ -420,6 +490,16 @@ const emptyDashboard = (): DashboardData => ({
   by_source: [],
   sources_all: [],
   known_models: [],
+  known_projects: [],
+})
+
+const emptyAnalyticsInsights = (): AnalyticsInsights => ({
+  previous_overview: null,
+  previous_trend: [],
+  cache_savings_usd: 0,
+  cost_sources: [],
+  flow_links: [],
+  top_sessions: [],
 })
 
 export const listPrices = (): Promise<ModelPrice[]> =>
@@ -434,12 +514,18 @@ export const upsertCustomPrice = (p: {
   cached_input_per_mtok?: number | null
 }): Promise<number> => call('upsert_custom_price', { p }, () => 1)
 
+export const recomputeMissingCosts = (): Promise<number> =>
+  call('recompute_missing_costs', {}, () => 0)
+
 export const getSettings = (): Promise<SettingsView> =>
   call('get_settings', {}, () => ({
     display_currency: 'CNY',
     usd_cny_rate: 7.1,
     collector_upstream: 'https://api.deepseek.com',
     hermes_home: '',
+    monthly_budget_usd: null,
+    daily_budget_usd: null,
+    theme: 'system',
   }))
 
 export const setSettings = (s: SettingsView): Promise<void> =>
@@ -478,6 +564,9 @@ export const exportData = (
 
 export const writeTextFile = (path: string, content: string): Promise<void> =>
   call('write_text_file', { path, content }, () => undefined)
+
+export const writeBinaryFile = (path: string, bytes: number[]): Promise<void> =>
+  call('write_binary_file', { path, bytes }, () => undefined)
 
 export const backupDb = (dest: string): Promise<void> =>
   call('backup_db', { dest_path: dest }, () => undefined)
