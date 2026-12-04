@@ -4,6 +4,7 @@ pub mod codex;
 pub mod collector_status;
 pub mod doubao;
 pub mod export;
+pub mod gateway;
 pub mod health;
 pub mod hermes;
 pub mod ide;

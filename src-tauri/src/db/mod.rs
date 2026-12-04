@@ -36,7 +36,7 @@ pub fn open(path: &std::path::Path) -> rusqlite::Result<Connection> {
 }
 
 /// 当前 schema 版本。每次结构变更 +1，并在 migrate 中追加增量脚本。
-const SCHEMA_VERSION: u32 = 4;
+const SCHEMA_VERSION: u32 = 5;
 
 /// 执行增量迁移并 seed 内置价格库。返回迁移后的版本号。
 pub fn migrate(conn: &Connection) -> rusqlite::Result<u32> {
@@ -188,6 +188,97 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<u32> {
         )?;
     }
 
+    if current < 5 {
+        // v2.0 反向代理网关核心表: 上游渠道 / 路由规则 / 虚拟 Key / 实时请求日志
+        conn.execute_batch(
+            r#"
+            -- 上游渠道（支持托管加密 API Key 或留空透传客户端 Key）
+            CREATE TABLE IF NOT EXISTS proxy_channel (
+                id                 INTEGER PRIMARY KEY,
+                name               TEXT NOT NULL,
+                slug               TEXT UNIQUE NOT NULL,          -- 前缀路由标识, 如 deepseek / anthropic / doubao
+                protocol           TEXT NOT NULL DEFAULT 'openai',-- openai | anthropic | gemini
+                base_url           TEXT NOT NULL,
+                api_key_enc        TEXT,                          -- 加密后的上游 API Key (NULL 表示透传客户端 Key)
+                key_hint           TEXT,                          -- 脱敏提示, 如 sk-ab...1234
+                provider_code      TEXT,                          -- 归因厂商代码, 如 deepseek / openai / anthropic
+                priority           INTEGER NOT NULL DEFAULT 100,  -- 越小优先级越高
+                weight             INTEGER NOT NULL DEFAULT 1,
+                enabled            INTEGER NOT NULL DEFAULT 1,
+                timeout_secs       INTEGER NOT NULL DEFAULT 120,
+                extra_headers_json TEXT,                          -- JSON 对象, 附加请求头
+                models_json        TEXT,                          -- JSON 数组, 支持的模型列表(展示/参考)
+                created_at         TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at         TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            -- 路由与模型映射规则
+            CREATE TABLE IF NOT EXISTS proxy_route (
+                id                       INTEGER PRIMARY KEY,
+                name                     TEXT NOT NULL,
+                match_type               TEXT NOT NULL,           -- prefix | model_exact | model_glob
+                match_pattern            TEXT NOT NULL,           -- 如 /p/deepseek | claude-sonnet-4-5 | deepseek-*
+                target_channel_id        INTEGER NOT NULL REFERENCES proxy_channel(id) ON DELETE CASCADE,
+                fallback_channel_ids_json TEXT,                   -- JSON 数组 [channel_id, ...]
+                rewrite_model            TEXT,                    -- 可选: 重写转发给上游的 model 名
+                priority                 INTEGER NOT NULL DEFAULT 100,
+                enabled                  INTEGER NOT NULL DEFAULT 1,
+                created_at               TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at               TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE INDEX IF NOT EXISTS idx_proxy_route_prio ON proxy_route(enabled, priority, id);
+
+            -- 本地虚拟 Key（用于多客户端归因、局域网鉴权、独立限流与预算风控）
+            CREATE TABLE IF NOT EXISTS proxy_virtual_key (
+                id                 INTEGER PRIMARY KEY,
+                name               TEXT NOT NULL,
+                key_hash           TEXT UNIQUE NOT NULL,          -- SHA-256 hex
+                key_prefix         TEXT NOT NULL,                 -- 展示前缀, 如 sk-tut-a1b2...
+                source_tag         TEXT NOT NULL DEFAULT 'proxy', -- 写入 usage_record.source
+                project            TEXT,                          -- 写入 usage_record.project
+                enabled            INTEGER NOT NULL DEFAULT 1,
+                rpm_limit          INTEGER,                       -- 每分钟最大请求数 (NULL = 不限)
+                daily_budget_usd   REAL,                          -- 日预算上限 USD (NULL = 不限)
+                monthly_budget_usd REAL,                          -- 月预算上限 USD (NULL = 不限)
+                budget_action      TEXT NOT NULL DEFAULT 'warn',  -- warn | block
+                created_at         TEXT NOT NULL DEFAULT (datetime('now')),
+                last_used_at       TEXT
+            );
+
+            -- 实时代理请求日志（元数据默认落盘, 请求/响应正文仅在开启抓包时记录）
+            CREATE TABLE IF NOT EXISTS proxy_request_log (
+                id                  INTEGER PRIMARY KEY,
+                request_id          TEXT NOT NULL,
+                recorded_at         TEXT NOT NULL,
+                virtual_key_id      INTEGER,
+                virtual_key_name    TEXT,
+                client_protocol     TEXT NOT NULL,                -- openai | anthropic | gemini
+                upstream_protocol   TEXT NOT NULL,                -- openai | anthropic | gemini
+                translated          INTEGER NOT NULL DEFAULT 0,   -- 是否发生了跨协议转换
+                channel_id          INTEGER,
+                channel_name        TEXT,
+                requested_model     TEXT,
+                actual_model        TEXT,
+                status_code         INTEGER NOT NULL,
+                is_stream           INTEGER NOT NULL DEFAULT 0,
+                ttft_ms             INTEGER,                      -- 首字延迟 (毫秒)
+                total_ms            INTEGER NOT NULL DEFAULT 0,   -- 总耗时 (毫秒)
+                prompt_tokens       INTEGER,
+                completion_tokens   INTEGER,
+                cached_tokens       INTEGER,
+                cost_usd            REAL,
+                error_message       TEXT,
+                failover_trace_json TEXT,                         -- JSON 数组记录重试/切换轨迹
+                req_body            TEXT,                         -- 可选抓包正文(已脱敏截断)
+                resp_body           TEXT                          -- 可选抓包正文(已脱敏截断)
+            );
+            CREATE INDEX IF NOT EXISTS idx_proxy_log_time ON proxy_request_log(recorded_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_proxy_log_status ON proxy_request_log(status_code);
+            CREATE INDEX IF NOT EXISTS idx_proxy_log_vkey ON proxy_request_log(virtual_key_id);
+            "#,
+        )?;
+    }
+
     // seed 内置厂商/模型/价格(幂等: 仅当 provider 表为空)
     price::seed_builtin(conn)?;
 
@@ -200,13 +291,21 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<u32> {
 
 /// 首次启动写入默认设置(幂等)。
 fn seed_settings(conn: &Connection) -> rusqlite::Result<()> {
-    let defaults: [(&str, &str); 5] = [
+    let defaults: [(&str, &str); 12] = [
         ("display_currency", "CNY"),
         ("usd_cny_rate", "7.1"),
         ("collector_port", "8765"),
         ("collector_upstream", "https://api.deepseek.com"),
         // 留空 = 自动探测(含运行中的免安装版); 也可固化指定目录
         ("hermes_home", ""),
+        // v2.0 反向代理网关默认设置
+        ("gateway_enabled", "1"),
+        ("gateway_bind_addr", "127.0.0.1"),
+        ("gateway_capture_payload", "0"),
+        ("gateway_log_retention_days", "7"),
+        ("gateway_log_max_rows", "5000"),
+        ("gateway_global_rpm", "0"),
+        ("gateway_budget_action", "warn"),
     ];
     for (k, v) in defaults {
         conn.execute(

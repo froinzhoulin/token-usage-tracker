@@ -7,6 +7,7 @@ pub mod db;
 pub mod domain;
 pub mod doubao_watcher;
 pub mod dsh_watcher;
+pub mod gateway;
 pub mod hermes_watcher;
 pub mod ide_watchers;
 pub mod mimo_watcher;
@@ -32,32 +33,12 @@ pub fn run() {
             let db = db::Db::new(conn, db_path.clone());
             let shared_conn = db.shared();
 
-            // 启动本地用量收集端点(仅 127.0.0.1)
+            // 初始化本地加密主密钥并启动 v2.0 异步反向代理网关（兼容 /api/v1/usage 与 /doubao）
             {
-                let probe = rusqlite::Connection::open(&db_path)?;
-                let port: u16 = probe
-                    .query_row(
-                        "SELECT value FROM kv_settings WHERE key='collector_port'",
-                        [],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(8765);
-                let stop = Arc::new(AtomicBool::new(false));
-                let info = collector::start(shared_conn, port, Arc::clone(&stop));
-                let info = match info {
-                    Ok(i) => i,
-                    Err(e) => collector::CollectorInfo {
-                        port,
-                        started: false,
-                        error: Some(e),
-                    },
-                };
-                app.manage(CollectorState {
-                    info: Arc::new(Mutex::new(Some(info))),
-                    stop,
-                });
+                let _ = gateway::crypto::init_master_key(&data_dir);
+                let gw_mgr = gateway::GatewayManager::new(shared_conn)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+                app.manage(gw_mgr);
             }
 
             // 启动 DSH 本机用量自动检测
@@ -381,6 +362,25 @@ pub fn run() {
             commands::ide::qoder_status,
             commands::ide::trae_status,
             commands::ide::cursor_status,
+            commands::gateway::gateway_status,
+            commands::gateway::gateway_get_config,
+            commands::gateway::gateway_save_config,
+            commands::gateway::gateway_reload,
+            commands::gateway::gateway_metrics,
+            commands::gateway::gateway_list_channels,
+            commands::gateway::gateway_upsert_channel,
+            commands::gateway::gateway_delete_channel,
+            commands::gateway::gateway_ping_channel,
+            commands::gateway::gateway_list_routes,
+            commands::gateway::gateway_upsert_route,
+            commands::gateway::gateway_delete_route,
+            commands::gateway::gateway_list_virtual_keys,
+            commands::gateway::gateway_create_virtual_key,
+            commands::gateway::gateway_update_virtual_key,
+            commands::gateway::gateway_delete_virtual_key,
+            commands::gateway::gateway_list_logs,
+            commands::gateway::gateway_get_log_detail,
+            commands::gateway::gateway_clear_logs,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

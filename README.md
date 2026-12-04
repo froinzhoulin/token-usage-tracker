@@ -3,7 +3,7 @@
 > 本地运行的 LLM Token 用量统计与分析桌面工具。
 > 自动检测 DeepSeek Harness / Claude Code / Codex / WorkBuddy / Hermes Agent / MiMo Code / ZCode / 豆包（Agent 编程模式 & 火山方舟）/ Antigravity / Qoder / Cursor / Trae 用量 · 本地透明代理采集 · 数据 100% 存本机，不上传任何东西。
 
-![Version](https://img.shields.io/badge/Version-v1.1.0-6366f1)
+![Version](https://img.shields.io/badge/Version-v2.0.1-6366f1)
 ![Tauri 2](https://img.shields.io/badge/Tauri-2.x-24C8D8?logo=tauri&logoColor=white)
 ![React 18](https://img.shields.io/badge/React-18-61DAFB?logo=react&logoColor=black)
 ![Rust](https://img.shields.io/badge/Rust-stable-DEA584?logo=rust&logoColor=white)
@@ -222,7 +222,7 @@ curl -X POST http://127.0.0.1:8765/api/v1/usage \
 
 系统要求：Windows 10/11（含 WebView2 运行时）。
 
-1. 下载安装包 `Token Usage Tracker_1.1.0_x64-setup.exe`（或直接运行绿色版 `token-usage-tracker.exe`）
+1. 下载安装包 `Token Usage Tracker_2.0.1_x64-setup.exe`（或直接运行绿色版 `token-usage-tracker.exe`）
 2. 打开应用即可——本机存在 `~/.dsh`、`~/.claude/projects`、`~/.codex/sessions`、`~/.workbuddy/projects`、Hermes home、`mimocode.db` 或 ZCode `db.sqlite` 时自动检测即刻生效，到「看板」页等待数据点亮
 
 ### 从源码构建
@@ -308,6 +308,19 @@ token-usage-tracker/
 - CSV 导入界面暂未开放（后端解析已实现并测试覆盖，计划在后续版本回归）
 
 ## 更新日志
+
+### v2.0.1
+
+- 🛠 **版本管理自动化**：新增版本号同步与自动递增脚本（`scripts/bump-version.mjs`）及项目构建约定（`AGENTS.md`），前端统一通过 Vite 注入的 `__APP_VERSION__` 读取版本号，保持 `package.json`、`Cargo.toml`、`tauri.conf.json` 与 `README.md` 一致
+
+### v2.0.0
+
+- 🚀 **全新异步反向代理网关（Axum + Tokio + Reqwest）**：
+  - 底层由阻塞式 `tiny_http` 升级为异步非阻塞网关，支持热重载端口/监听地址与零重启配置生效，100% 兼容原有 `/api/v1/usage`、`/api/v1/ping` 与 `/doubao`
+  - **多渠道上游池与混合鉴权**：支持一键预设 DeepSeek / OpenAI / Anthropic / Gemini / 豆包·火山方舟 / 智谱 / Kimi / MiMo；上游 API Key 本地 AES-256-GCM 加密托管（不存明文），留空即自动透传客户端 Key；支持签发多把 `sk-tut-*` 本地虚拟 Key 实现项目归因与局域网（`0.0.0.0`）强制鉴权
+  - **三协议原生采集 + OpenAI ↔ Anthropic 双向互转**：原生支持 OpenAI（Chat / Responses）、Anthropic（`/v1/messages`）与 Gemini（`/v1beta/models`）精确用量与缓存采集；内置非流式 & SSE 流式 OpenAI ↔ Anthropic 双向转换器（含 `tools`/`tool_use` 与 `thinking`/`reasoning_content`），支持 Claude Code 无缝调用国产/OpenAI 兼容模型
+  - **路由、模型重写、故障切换与预算风控**：支持路径前缀 / 模型精确 / 模型通配符路由与模型名重写；主渠道遇 429/5xx/超时自动冷却并 Failover 至备用渠道；支持全局与虚拟 Key 级 RPM 限流及日/月预算告警或 429 熔断拦截
+  - **「代理网关」可视化控制台与实时流量观测**：新增左侧一级入口，提供 24h 吞吐/TTFT 指标、渠道测速、路由与虚拟 Key 管理、实时请求流列表及可选正文抓包详情抽屉
 
 ### v1.1.0
 

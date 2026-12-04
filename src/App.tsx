@@ -6,6 +6,7 @@ import {
   LayoutGrid,
   Monitor,
   Moon,
+  Network,
   PlugZap,
   ShieldCheck,
   SlidersHorizontal,
@@ -25,6 +26,7 @@ import TitleBar from './components/TitleBar'
 import Dashboard, { type AnalyticsView } from './pages/Dashboard'
 import Records from './pages/Records'
 import CollectPage from './pages/CollectPage'
+import ProxyGatewayPage from './pages/ProxyGatewayPage'
 import SettingsPage from './pages/Settings'
 import {
   applyTheme,
@@ -34,7 +36,7 @@ import {
 } from './utils/theme'
 import './styles/global.css'
 
-type MainTab = 'analytics' | 'records' | 'collect' | 'settings'
+type MainTab = 'analytics' | 'gateway' | 'records' | 'collect' | 'settings'
 
 const ANALYTICS_NAV: { key: AnalyticsView; label: string; icon: ReactNode }[] = [
   { key: 'overview', label: '总览仪表盘', icon: <LayoutGrid size={16} strokeWidth={1.9} /> },
@@ -44,6 +46,7 @@ const ANALYTICS_NAV: { key: AnalyticsView; label: string; icon: ReactNode }[] = 
 ]
 
 const MANAGE_NAV: { key: Exclude<MainTab, 'analytics'>; label: string; icon: ReactNode }[] = [
+  { key: 'gateway', label: '代理网关', icon: <Network size={16} strokeWidth={1.9} /> },
   { key: 'collect', label: '集成中心', icon: <PlugZap size={16} strokeWidth={1.9} /> },
   { key: 'records', label: '用量明细', icon: <TableProperties size={16} strokeWidth={1.9} /> },
   { key: 'settings', label: '系统设置', icon: <SlidersHorizontal size={16} strokeWidth={1.9} /> },
@@ -184,6 +187,7 @@ export default function App() {
                 onOpenSettings={() => setTab('settings')}
               />
             )}
+            {tab === 'gateway' && <ProxyGatewayPage />}
             {tab === 'records' && <Records />}
             {tab === 'collect' && <CollectPage />}
             {tab === 'settings' && <SettingsPage />}

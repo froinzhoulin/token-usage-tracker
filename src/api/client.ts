@@ -259,7 +259,7 @@ async function call<R>(cmd: string, args: unknown, mock: () => R): Promise<R> {
 
 export const getHealth = (): Promise<HealthInfo> =>
   call('health', {}, () => ({
-    app_version: '1.0.0 (browser preview)',
+    app_version: `${__APP_VERSION__} (browser preview)`,
     db_path: null,
     db_ready: false,
     db_version: 0,
@@ -631,3 +631,290 @@ export async function pickDirectory(title = '选择目录'): Promise<string | nu
   const picked = await open({ multiple: false, directory: true, title })
   return typeof picked === 'string' ? picked : null
 }
+
+// ---------------- v2.0 反向代理网关类型与 IPC ----------------
+
+export type GatewayProtocol = 'openai' | 'anthropic' | 'gemini'
+
+export interface GatewayStatusInfo {
+  running: boolean
+  enabled: boolean
+  bind_addr: string
+  port: number
+  base_url: string
+  error: string | null
+}
+
+export interface GatewayConfigView {
+  enabled: boolean
+  port: number
+  bind_addr: string
+  capture_payload: boolean
+  log_retention_days: number
+  log_max_rows: number
+  global_rpm: number
+  budget_action: 'warn' | 'block' | string
+  collector_upstream: string
+}
+
+export interface GatewayMetricsInfo {
+  total_requests_24h: number
+  success_requests_24h: number
+  error_requests_24h: number
+  avg_ttft_ms_24h: number | null
+  avg_total_ms_24h: number | null
+  total_tokens_24h: number
+  total_cost_usd_24h: number
+}
+
+export interface ProxyChannel {
+  id: number
+  name: string
+  slug: string
+  protocol: GatewayProtocol | string
+  base_url: string
+  has_api_key: boolean
+  key_hint: string | null
+  provider_code: string | null
+  priority: number
+  weight: number
+  enabled: boolean
+  timeout_secs: number
+  extra_headers_json: string | null
+  models: string[]
+  created_at: string
+  updated_at: string
+}
+
+export interface ProxyChannelInput {
+  id?: number | null
+  name: string
+  slug: string
+  protocol: GatewayProtocol | string
+  base_url: string
+  api_key?: string | null
+  provider_code?: string | null
+  priority?: number
+  weight?: number
+  enabled?: boolean
+  timeout_secs?: number
+  extra_headers_json?: string | null
+  models?: string[]
+}
+
+export interface ChannelPingResult {
+  ok: boolean
+  status_code: number | null
+  latency_ms: number
+  message: string
+}
+
+export interface ProxyRoute {
+  id: number
+  name: string
+  match_type: 'prefix' | 'model_exact' | 'model_glob' | string
+  match_pattern: string
+  target_channel_id: number
+  fallback_channel_ids: number[]
+  rewrite_model: string | null
+  priority: number
+  enabled: boolean
+  created_at: string
+  updated_at: string
+}
+
+export interface ProxyRouteInput {
+  id?: number | null
+  name: string
+  match_type: 'prefix' | 'model_exact' | 'model_glob' | string
+  match_pattern: string
+  target_channel_id: number
+  fallback_channel_ids?: number[]
+  rewrite_model?: string | null
+  priority?: number
+  enabled?: boolean
+}
+
+export interface ProxyVirtualKey {
+  id: number
+  name: string
+  key_prefix: string
+  source_tag: string
+  project: string | null
+  enabled: boolean
+  rpm_limit: number | null
+  daily_budget_usd: number | null
+  monthly_budget_usd: number | null
+  budget_action: 'warn' | 'block' | string
+  created_at: string
+  last_used_at: string | null
+}
+
+export interface ProxyVirtualKeyInput {
+  id?: number | null
+  name: string
+  source_tag?: string | null
+  project?: string | null
+  enabled?: boolean
+  rpm_limit?: number | null
+  daily_budget_usd?: number | null
+  monthly_budget_usd?: number | null
+  budget_action?: 'warn' | 'block' | string
+}
+
+export interface CreatedVirtualKey {
+  key: ProxyVirtualKey
+  plain_key: string
+}
+
+export interface ProxyRequestLog {
+  id: number
+  request_id: string
+  recorded_at: string
+  virtual_key_id: number | null
+  virtual_key_name: string | null
+  client_protocol: string
+  upstream_protocol: string
+  translated: boolean
+  channel_id: number | null
+  channel_name: string | null
+  requested_model: string | null
+  actual_model: string | null
+  status_code: number
+  is_stream: boolean
+  ttft_ms: number | null
+  total_ms: number
+  prompt_tokens: number | null
+  completion_tokens: number | null
+  cached_tokens: number | null
+  cost_usd: number | null
+  error_message: string | null
+  failover_trace: string[]
+  req_body: string | null
+  resp_body: string | null
+}
+
+export const gatewayStatus = (): Promise<GatewayStatusInfo> =>
+  call('gateway_status', undefined, () => ({
+    running: false,
+    enabled: true,
+    bind_addr: '127.0.0.1',
+    port: 8765,
+    base_url: 'http://127.0.0.1:8765',
+    error: '浏览器预览模式',
+  }))
+
+export const gatewayGetConfig = (): Promise<GatewayConfigView> =>
+  call('gateway_get_config', undefined, () => ({
+    enabled: true,
+    port: 8765,
+    bind_addr: '127.0.0.1',
+    capture_payload: false,
+    log_retention_days: 7,
+    log_max_rows: 5000,
+    global_rpm: 0,
+    budget_action: 'warn',
+    collector_upstream: 'https://api.deepseek.com',
+  }))
+
+export const gatewaySaveConfig = (config: GatewayConfigView): Promise<GatewayStatusInfo> =>
+  call('gateway_save_config', { config }, () => ({
+    running: config.enabled,
+    enabled: config.enabled,
+    bind_addr: config.bind_addr,
+    port: config.port,
+    base_url: `http://127.0.0.1:${config.port}`,
+    error: null,
+  }))
+
+export const gatewayReload = (): Promise<GatewayStatusInfo> =>
+  call('gateway_reload', undefined, () => ({
+    running: true,
+    enabled: true,
+    bind_addr: '127.0.0.1',
+    port: 8765,
+    base_url: 'http://127.0.0.1:8765',
+    error: null,
+  }))
+
+export const gatewayMetrics = (): Promise<GatewayMetricsInfo> =>
+  call('gateway_metrics', undefined, () => ({
+    total_requests_24h: 0,
+    success_requests_24h: 0,
+    error_requests_24h: 0,
+    avg_ttft_ms_24h: null,
+    avg_total_ms_24h: null,
+    total_tokens_24h: 0,
+    total_cost_usd_24h: 0,
+  }))
+
+export const gatewayListChannels = (): Promise<ProxyChannel[]> =>
+  call('gateway_list_channels', undefined, () => [])
+
+export const gatewayUpsertChannel = (input: ProxyChannelInput): Promise<ProxyChannel> =>
+  call('gateway_upsert_channel', { input }, () => {
+    throw new Error('preview mode')
+  })
+
+export const gatewayDeleteChannel = (id: number): Promise<void> =>
+  call('gateway_delete_channel', { id }, () => undefined)
+
+export const gatewayPingChannel = (id: number): Promise<ChannelPingResult> =>
+  call('gateway_ping_channel', { id }, () => ({
+    ok: false,
+    status_code: null,
+    latency_ms: 0,
+    message: '浏览器预览模式',
+  }))
+
+export const gatewayListRoutes = (): Promise<ProxyRoute[]> =>
+  call('gateway_list_routes', undefined, () => [])
+
+export const gatewayUpsertRoute = (input: ProxyRouteInput): Promise<ProxyRoute> =>
+  call('gateway_upsert_route', { input }, () => {
+    throw new Error('preview mode')
+  })
+
+export const gatewayDeleteRoute = (id: number): Promise<void> =>
+  call('gateway_delete_route', { id }, () => undefined)
+
+export const gatewayListVirtualKeys = (): Promise<ProxyVirtualKey[]> =>
+  call('gateway_list_virtual_keys', undefined, () => [])
+
+export const gatewayCreateVirtualKey = (
+  input: ProxyVirtualKeyInput,
+): Promise<CreatedVirtualKey> =>
+  call('gateway_create_virtual_key', { input }, () => {
+    throw new Error('preview mode')
+  })
+
+export const gatewayUpdateVirtualKey = (
+  input: ProxyVirtualKeyInput,
+): Promise<ProxyVirtualKey> =>
+  call('gateway_update_virtual_key', { input }, () => {
+    throw new Error('preview mode')
+  })
+
+export const gatewayDeleteVirtualKey = (id: number): Promise<void> =>
+  call('gateway_delete_virtual_key', { id }, () => undefined)
+
+export const gatewayListLogs = (params?: {
+  limit?: number
+  statusFilter?: string
+  channelId?: number
+}): Promise<ProxyRequestLog[]> =>
+  call(
+    'gateway_list_logs',
+    {
+      limit: params?.limit ?? 100,
+      statusFilter: params?.statusFilter ?? null,
+      channelId: params?.channelId ?? null,
+    },
+    () => [],
+  )
+
+export const gatewayGetLogDetail = (id: number): Promise<ProxyRequestLog | null> =>
+  call('gateway_get_log_detail', { id }, () => null)
+
+export const gatewayClearLogs = (): Promise<number> =>
+  call('gateway_clear_logs', undefined, () => 0)

@@ -104,7 +104,7 @@ export default function TitleBar({
           Token Usage Tracker
         </span>
         <span className="titlebar-ver" title={health?.db_path ?? ''} data-tauri-drag-region>
-          v{health?.app_version ?? '1.1.0'}
+          v{health?.app_version ?? __APP_VERSION__}
           {!isDesktop && ' · Web 预览'}
         </span>
       </div>
