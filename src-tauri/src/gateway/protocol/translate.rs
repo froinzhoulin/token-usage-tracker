@@ -1079,4 +1079,393 @@ mod tests {
         assert_eq!(usage.cached_tokens, Some(5));
         assert_eq!(usage.completion_tokens, Some(3));
     }
+
+    #[test]
+    fn openai_req_to_gemini_and_resp_back() {
+        let req = json!({
+            "model": "gpt-4o",
+            "stream": false,
+            "temperature": 0.5,
+            "max_tokens": 256,
+            "messages": [
+                {"role": "system", "content": "Be concise"},
+                {"role": "user", "content": "Say hi"}
+            ]
+        });
+        let (g_bytes, model, stream) =
+            openai_req_to_gemini(&serde_json::to_vec(&req).unwrap(), Some("gemini-2.5-flash"))
+                .unwrap();
+        assert_eq!(model, "gemini-2.5-flash");
+        assert!(!stream);
+        let g_val: Value = serde_json::from_slice(&g_bytes).unwrap();
+        assert_eq!(g_val["systemInstruction"]["parts"][0]["text"], "Be concise");
+        assert_eq!(g_val["contents"][0]["role"], "user");
+
+        let g_resp = json!({
+            "candidates": [{
+                "content": {"role": "model", "parts": [{"text": "Hi there!"}]},
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 12,
+                "candidatesTokenCount": 4,
+                "cachedContentTokenCount": 2
+            }
+        });
+        let (oai_bytes, usage) =
+            gemini_resp_to_openai(&serde_json::to_vec(&g_resp).unwrap(), Some("gemini-2.5-flash"))
+                .unwrap();
+        let oai: Value = serde_json::from_slice(&oai_bytes).unwrap();
+        assert_eq!(oai["choices"][0]["message"]["content"], "Hi there!");
+        assert_eq!(usage.prompt_tokens, Some(12));
+        assert_eq!(usage.completion_tokens, Some(4));
+        assert_eq!(usage.cached_tokens, Some(2));
+    }
+}
+
+// ===========================================================================
+// 5. OpenAI ↔ Gemini 协议转换（供 OpenAI / Anthropic 客户端无感调用 Gemini）
+// ===========================================================================
+
+pub fn openai_req_to_gemini(
+    body: &[u8],
+    rewrite_model: Option<&str>,
+) -> Result<(Vec<u8>, String, bool), String> {
+    let v: Value =
+        serde_json::from_slice(body).map_err(|e| format!("OpenAI 请求体解析失败: {e}"))?;
+    let model = rewrite_model
+        .map(|s| s.to_string())
+        .or_else(|| v.get("model").and_then(|m| m.as_str()).map(|s| s.to_string()))
+        .unwrap_or_else(|| "gemini-2.5-flash".to_string());
+    let stream = v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
+
+    let mut sys_parts: Vec<Value> = Vec::new();
+    let mut contents: Vec<Value> = Vec::new();
+
+    if let Some(arr) = v.get("messages").and_then(|m| m.as_array()) {
+        for msg in arr {
+            let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("user");
+            if role == "system" || role == "developer" {
+                let text = extract_openai_text(msg.get("content"));
+                if !text.is_empty() {
+                    sys_parts.push(json!({"text": text}));
+                }
+                continue;
+            }
+            if role == "tool" {
+                let name = msg
+                    .get("name")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("tool_result");
+                let text = extract_openai_text(msg.get("content"));
+                contents.push(json!({
+                    "role": "user",
+                    "parts": [{
+                        "functionResponse": {
+                            "name": name,
+                            "response": {"content": text}
+                        }
+                    }]
+                }));
+                continue;
+            }
+            let g_role = if role == "assistant" { "model" } else { "user" };
+            let mut parts: Vec<Value> = Vec::new();
+            let text = extract_openai_text(msg.get("content"));
+            if !text.is_empty() {
+                parts.push(json!({"text": text}));
+            }
+            if let Some(tcs) = msg.get("tool_calls").and_then(|x| x.as_array()) {
+                for tc in tcs {
+                    let fname = tc
+                        .get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("unknown");
+                    let args_str = tc
+                        .get("function")
+                        .and_then(|f| f.get("arguments"))
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("{}");
+                    let args_val: Value = serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
+                    parts.push(json!({
+                        "functionCall": {"name": fname, "args": args_val}
+                    }));
+                }
+            }
+            if !parts.is_empty() {
+                contents.push(json!({"role": g_role, "parts": parts}));
+            }
+        }
+    }
+
+    let mut out = json!({ "contents": contents });
+    if !sys_parts.is_empty() {
+        out["systemInstruction"] = json!({"parts": sys_parts});
+    }
+
+    let mut gen_cfg = serde_json::Map::new();
+    if let Some(t) = v.get("temperature") {
+        gen_cfg.insert("temperature".into(), t.clone());
+    }
+    if let Some(tp) = v.get("top_p") {
+        gen_cfg.insert("topP".into(), tp.clone());
+    }
+    if let Some(mt) = v.get("max_tokens").or_else(|| v.get("max_completion_tokens")) {
+        gen_cfg.insert("maxOutputTokens".into(), mt.clone());
+    }
+    if !gen_cfg.is_empty() {
+        out["generationConfig"] = Value::Object(gen_cfg);
+    }
+
+    if let Some(tools) = v.get("tools").and_then(|t| t.as_array()) {
+        let mut decls = Vec::new();
+        for tool in tools {
+            if let Some(f) = tool.get("function") {
+                let name = f.get("name").and_then(|s| s.as_str()).unwrap_or("");
+                if name.is_empty() {
+                    continue;
+                }
+                let mut decl = json!({"name": name});
+                if let Some(d) = f.get("description") {
+                    decl["description"] = d.clone();
+                }
+                if let Some(p) = f.get("parameters") {
+                    decl["parameters"] = p.clone();
+                }
+                decls.push(decl);
+            }
+        }
+        if !decls.is_empty() {
+            out["tools"] = json!([{"functionDeclarations": decls}]);
+        }
+    }
+
+    let bytes = serde_json::to_vec(&out).map_err(|e| format!("序列化 Gemini 请求失败: {e}"))?;
+    Ok((bytes, model, stream))
+}
+
+fn extract_openai_text(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|blk| blk.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+pub fn gemini_resp_to_openai(
+    body: &[u8],
+    requested_model: Option<&str>,
+) -> Result<(Vec<u8>, ExtractedUsage), String> {
+    let v: Value =
+        serde_json::from_slice(body).map_err(|e| format!("Gemini 响应体解析失败: {e}"))?;
+    let usage = super::gemini::parse_usage(&v).unwrap_or_default();
+    let model = requested_model
+        .map(|s| s.to_string())
+        .or_else(|| usage.model.clone())
+        .unwrap_or_else(|| "gemini".to_string());
+
+    let mut text = String::new();
+    let mut tool_calls: Vec<Value> = Vec::new();
+    let mut finish_reason = "stop";
+
+    if let Some(cand) = v.get("candidates").and_then(|c| c.as_array()).and_then(|a| a.first()) {
+        if let Some(parts) = cand
+            .get("content")
+            .and_then(|c| c.get("parts"))
+            .and_then(|p| p.as_array())
+        {
+            for (idx, part) in parts.iter().enumerate() {
+                if let Some(t) = part.get("text").and_then(|s| s.as_str()) {
+                    text.push_str(t);
+                }
+                if let Some(fc) = part.get("functionCall") {
+                    let name = fc.get("name").and_then(|s| s.as_str()).unwrap_or("tool");
+                    let args = fc
+                        .get("args")
+                        .map(|a| serde_json::to_string(a).unwrap_or_else(|_| "{}".into()))
+                        .unwrap_or_else(|| "{}".into());
+                    tool_calls.push(json!({
+                        "id": format!("call_gemini_{idx}"),
+                        "type": "function",
+                        "function": {"name": name, "arguments": args}
+                    }));
+                }
+            }
+        }
+        finish_reason = match cand.get("finishReason").and_then(|s| s.as_str()) {
+            Some("MAX_TOKENS") => "length",
+            _ if !tool_calls.is_empty() => "tool_calls",
+            _ => "stop",
+        };
+    }
+
+    let mut msg = json!({
+        "role": "assistant",
+        "content": if text.is_empty() && !tool_calls.is_empty() { Value::Null } else { Value::String(text) }
+    });
+    if !tool_calls.is_empty() {
+        msg["tool_calls"] = Value::Array(tool_calls);
+    }
+
+    let now = chrono::Utc::now().timestamp();
+    let out = json!({
+        "id": format!("chatcmpl-gem-{now}"),
+        "object": "chat.completion",
+        "created": now,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "message": msg,
+            "finish_reason": finish_reason
+        }],
+        "usage": {
+            "prompt_tokens": usage.prompt_tokens.unwrap_or(0),
+            "completion_tokens": usage.completion_tokens.unwrap_or(0),
+            "total_tokens": usage.prompt_tokens.unwrap_or(0) + usage.completion_tokens.unwrap_or(0)
+        }
+    });
+    let bytes = serde_json::to_vec(&out).map_err(|e| format!("序列化 OpenAI 响应失败: {e}"))?;
+    Ok((bytes, usage))
+}
+
+pub struct GeminiToOpenAiStream {
+    pub usage: ExtractedUsage,
+    model: String,
+    id: String,
+    created: i64,
+    sent_role: bool,
+    finished: bool,
+}
+
+impl GeminiToOpenAiStream {
+    pub fn new(requested_model: Option<&str>) -> Self {
+        let now = chrono::Utc::now().timestamp();
+        Self {
+            usage: ExtractedUsage::default(),
+            model: requested_model.unwrap_or("gemini").to_string(),
+            id: format!("chatcmpl-gem-{now}"),
+            created: now,
+            sent_role: false,
+            finished: false,
+        }
+    }
+
+    pub fn feed_sse_line(&mut self, raw_line: &str) -> String {
+        let line = raw_line.trim();
+        let Some(data) = line.strip_prefix("data:") else {
+            return String::new();
+        };
+        let payload = data.trim();
+        if payload.is_empty() || payload == "[DONE]" {
+            return String::new();
+        }
+        let Ok(v) = serde_json::from_str::<Value>(payload) else {
+            return String::new();
+        };
+        if let Some(u) = super::gemini::parse_usage(&v) {
+            if u.prompt_tokens.is_some() {
+                self.usage.prompt_tokens = u.prompt_tokens;
+            }
+            if u.completion_tokens.is_some() {
+                self.usage.completion_tokens = u.completion_tokens;
+            }
+            if u.cached_tokens.is_some() {
+                self.usage.cached_tokens = u.cached_tokens;
+            }
+            if u.model.is_some() {
+                self.usage.model = u.model;
+            }
+        }
+
+        let mut out = String::new();
+        if let Some(cand) = v.get("candidates").and_then(|c| c.as_array()).and_then(|a| a.first()) {
+            let mut text_delta = String::new();
+            let mut tool_calls: Vec<Value> = Vec::new();
+            if let Some(parts) = cand
+                .get("content")
+                .and_then(|c| c.get("parts"))
+                .and_then(|p| p.as_array())
+            {
+                for (idx, part) in parts.iter().enumerate() {
+                    if let Some(t) = part.get("text").and_then(|s| s.as_str()) {
+                        text_delta.push_str(t);
+                    }
+                    if let Some(fc) = part.get("functionCall") {
+                        let name = fc.get("name").and_then(|s| s.as_str()).unwrap_or("tool");
+                        let args = fc
+                            .get("args")
+                            .map(|a| serde_json::to_string(a).unwrap_or_else(|_| "{}".into()))
+                            .unwrap_or_else(|| "{}".into());
+                        tool_calls.push(json!({
+                            "index": idx,
+                            "id": format!("call_gemini_{idx}"),
+                            "type": "function",
+                            "function": {"name": name, "arguments": args}
+                        }));
+                    }
+                }
+            }
+            let finish_reason = cand
+                .get("finishReason")
+                .and_then(|s| s.as_str())
+                .map(|r| if r == "MAX_TOKENS" { "length" } else { "stop" });
+
+            if !text_delta.is_empty() || !tool_calls.is_empty() || finish_reason.is_some() {
+                let mut delta = serde_json::Map::new();
+                if !self.sent_role {
+                    delta.insert("role".into(), Value::String("assistant".into()));
+                    self.sent_role = true;
+                }
+                if !text_delta.is_empty() {
+                    delta.insert("content".into(), Value::String(text_delta));
+                }
+                if !tool_calls.is_empty() {
+                    delta.insert("tool_calls".into(), Value::Array(tool_calls));
+                }
+                let chunk = json!({
+                    "id": self.id,
+                    "object": "chat.completion.chunk",
+                    "created": self.created,
+                    "model": self.model,
+                    "choices": [{
+                        "index": 0,
+                        "delta": Value::Object(delta),
+                        "finish_reason": finish_reason
+                    }]
+                });
+                out.push_str(&format!("data: {}\n\n", chunk));
+            }
+        }
+        out
+    }
+
+    pub fn finish(&mut self) -> String {
+        if self.finished {
+            return String::new();
+        }
+        self.finished = true;
+        let mut out = String::new();
+        if self.usage.prompt_tokens.is_some() || self.usage.completion_tokens.is_some() {
+            let chunk = json!({
+                "id": self.id,
+                "object": "chat.completion.chunk",
+                "created": self.created,
+                "model": self.model,
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": self.usage.prompt_tokens.unwrap_or(0),
+                    "completion_tokens": self.usage.completion_tokens.unwrap_or(0),
+                    "total_tokens": self.usage.prompt_tokens.unwrap_or(0) + self.usage.completion_tokens.unwrap_or(0)
+                }
+            });
+            out.push_str(&format!("data: {}\n\n", chunk));
+        }
+        out.push_str("data: [DONE]\n\n");
+        out
+    }
 }

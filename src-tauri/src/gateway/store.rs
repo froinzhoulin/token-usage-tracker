@@ -216,6 +216,39 @@ fn parse_models(json: Option<String>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// 将多 Key 文本（支持换行或逗号分隔）切分并去重；加密存为 `\n` 拼接文本以兼容单 Key
+fn normalize_key_pool(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split(|c| c == '\n' || c == '\r' || c == ',') {
+        let s = part.trim();
+        if !s.is_empty() && !out.iter().any(|x| x == s) {
+            out.push(s.to_string());
+        }
+    }
+    out
+}
+
+fn encrypt_key_pool(raw: &str) -> Result<(Option<String>, Option<String>), String> {
+    let keys = normalize_key_pool(raw);
+    if keys.is_empty() {
+        return Ok((None, None));
+    }
+    let joined = keys.join("\n");
+    let enc = crypto::encrypt_secret(&joined)?;
+    let hint = if keys.len() == 1 {
+        crypto::mask_secret(&keys[0])
+    } else {
+        format!("{}把Key · {} 等", keys.len(), crypto::mask_secret(&keys[0]))
+    };
+    Ok((Some(enc), Some(hint)))
+}
+
+/// 解密渠道密钥池（兼容单把 Key 与多把 `\n` 分隔的 Key Pool）
+pub fn decrypt_key_pool(enc: &str) -> Result<Vec<String>, String> {
+    let plain = crypto::decrypt_secret(enc)?;
+    Ok(normalize_key_pool(&plain))
+}
+
 pub fn list_channels_with_secrets(conn: &Connection) -> Result<Vec<ProxyChannelSecret>, String> {
     let mut stmt = conn
         .prepare(
@@ -295,28 +328,46 @@ pub fn upsert_channel(conn: &Connection, input: ProxyChannelInput) -> Result<Pro
     let weight = input.weight.unwrap_or(1).max(1);
     let enabled = if input.enabled.unwrap_or(true) { 1 } else { 0 };
     let timeout_secs = input.timeout_secs.unwrap_or(120).clamp(5, 600);
-    let models_json = input
+    let models_json_input = input
         .models
         .map(|m| serde_json::to_string(&m).unwrap_or_else(|_| "[]".into()));
 
     let id = if let Some(id) = input.id {
         // 更新
-        let (enc_opt, hint_opt): (Option<String>, Option<String>) = match input.api_key {
-            None => {
-                // 保持原密文不变
-                conn.query_row(
-                    "SELECT api_key_enc, key_hint FROM proxy_channel WHERE id = ?1",
-                    params![id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .map_err(|e| format!("渠道不存在: {e}"))?
-            }
-            Some(ref k) if k.trim().is_empty() => (None, None),
-            Some(ref k) => {
-                let t = k.trim();
-                (Some(crypto::encrypt_secret(t)?), Some(crypto::mask_secret(t)))
-            }
-        };
+        let (enc_opt, hint_opt, existing_models): (Option<String>, Option<String>, Option<String>) =
+            match input.api_key {
+                None => {
+                    // 保持原密文不变
+                    conn.query_row(
+                        "SELECT api_key_enc, key_hint, models_json FROM proxy_channel WHERE id = ?1",
+                        params![id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .map_err(|e| format!("渠道不存在: {e}"))?
+                }
+                Some(ref k) if k.trim().is_empty() => {
+                    let old_models: Option<String> = conn
+                        .query_row(
+                            "SELECT models_json FROM proxy_channel WHERE id = ?1",
+                            params![id],
+                            |r| r.get(0),
+                        )
+                        .map_err(|e| format!("渠道不存在: {e}"))?;
+                    (None, None, old_models)
+                }
+                Some(ref k) => {
+                    let old_models: Option<String> = conn
+                        .query_row(
+                            "SELECT models_json FROM proxy_channel WHERE id = ?1",
+                            params![id],
+                            |r| r.get(0),
+                        )
+                        .map_err(|e| format!("渠道不存在: {e}"))?;
+                    let (e, h) = encrypt_key_pool(k)?;
+                    (e, h, old_models)
+                }
+            };
+        let models_json = models_json_input.or(existing_models);
         conn.execute(
             "UPDATE proxy_channel
              SET name=?1, slug=?2, protocol=?3, base_url=?4, api_key_enc=?5, key_hint=?6,
@@ -345,10 +396,7 @@ pub fn upsert_channel(conn: &Connection, input: ProxyChannelInput) -> Result<Pro
     } else {
         // 新建
         let (enc_opt, hint_opt) = match input.api_key {
-            Some(ref k) if !k.trim().is_empty() => {
-                let t = k.trim();
-                (Some(crypto::encrypt_secret(t)?), Some(crypto::mask_secret(t)))
-            }
+            Some(ref k) if !k.trim().is_empty() => encrypt_key_pool(k)?,
             _ => (None, None),
         };
         conn.execute(
@@ -369,7 +417,7 @@ pub fn upsert_channel(conn: &Connection, input: ProxyChannelInput) -> Result<Pro
                 enabled,
                 timeout_secs,
                 input.extra_headers_json,
-                models_json
+                models_json_input
             ],
         )
         .map_err(|e| format!("创建渠道失败（检查 slug 是否重复）: {e}"))?;
@@ -379,6 +427,16 @@ pub fn upsert_channel(conn: &Connection, input: ProxyChannelInput) -> Result<Pro
     get_channel_secret_by_id(conn, id)?
         .map(|s| s.channel)
         .ok_or_else(|| "渠道保存后未找到".into())
+}
+
+pub fn update_channel_models(conn: &Connection, id: i64, models: &[String]) -> Result<(), String> {
+    let json = serde_json::to_string(models).unwrap_or_else(|_| "[]".into());
+    conn.execute(
+        "UPDATE proxy_channel SET models_json = ?1, updated_at = datetime('now') WHERE id = ?2",
+        params![json, id],
+    )
+    .map_err(|e| format!("更新渠道模型列表失败: {e}"))?;
+    Ok(())
 }
 
 pub fn delete_channel(conn: &Connection, id: i64) -> Result<(), String> {
@@ -403,8 +461,15 @@ pub struct ProxyRoute {
     pub rewrite_model: Option<String>,
     pub priority: i64,
     pub enabled: bool,
+    /// `failover` | `weighted`
+    #[serde(default = "default_lb_strategy")]
+    pub lb_strategy: String,
     pub created_at: String,
     pub updated_at: String,
+}
+
+fn default_lb_strategy() -> String {
+    "failover".to_string()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -418,6 +483,7 @@ pub struct ProxyRouteInput {
     pub rewrite_model: Option<String>,
     pub priority: Option<i64>,
     pub enabled: Option<bool>,
+    pub lb_strategy: Option<String>,
 }
 
 pub fn list_routes(conn: &Connection) -> Result<Vec<ProxyRoute>, String> {
@@ -425,7 +491,7 @@ pub fn list_routes(conn: &Connection) -> Result<Vec<ProxyRoute>, String> {
         .prepare(
             "SELECT id, name, match_type, match_pattern, target_channel_id,
                     fallback_channel_ids_json, rewrite_model, priority, enabled,
-                    created_at, updated_at
+                    created_at, updated_at, lb_strategy
              FROM proxy_route
              ORDER BY priority ASC, id ASC",
         )
@@ -436,6 +502,11 @@ pub fn list_routes(conn: &Connection) -> Result<Vec<ProxyRoute>, String> {
             let fallback_channel_ids = fb_json
                 .and_then(|s| serde_json::from_str::<Vec<i64>>(&s).ok())
                 .unwrap_or_default();
+            let lb: String = r
+                .get::<_, Option<String>>(11)
+                .unwrap_or(None)
+                .filter(|s| s == "weighted" || s == "failover")
+                .unwrap_or_else(default_lb_strategy);
             Ok(ProxyRoute {
                 id: r.get(0)?,
                 name: r.get(1)?,
@@ -446,6 +517,7 @@ pub fn list_routes(conn: &Connection) -> Result<Vec<ProxyRoute>, String> {
                 rewrite_model: r.get(6)?,
                 priority: r.get(7)?,
                 enabled: r.get::<_, i64>(8)? != 0,
+                lb_strategy: lb,
                 created_at: r.get(9)?,
                 updated_at: r.get(10)?,
             })
@@ -479,14 +551,18 @@ pub fn upsert_route(conn: &Connection, input: ProxyRouteInput) -> Result<ProxyRo
         .filter(|s| !s.is_empty());
     let priority = input.priority.unwrap_or(100);
     let enabled = if input.enabled.unwrap_or(true) { 1 } else { 0 };
+    let lb_strategy = match input.lb_strategy.as_deref() {
+        Some("weighted") => "weighted",
+        _ => "failover",
+    };
 
     let id = if let Some(id) = input.id {
         conn.execute(
             "UPDATE proxy_route
              SET name=?1, match_type=?2, match_pattern=?3, target_channel_id=?4,
                  fallback_channel_ids_json=?5, rewrite_model=?6, priority=?7, enabled=?8,
-                 updated_at=datetime('now')
-             WHERE id=?9",
+                 lb_strategy=?9, updated_at=datetime('now')
+             WHERE id=?10",
             params![
                 name,
                 match_type,
@@ -496,6 +572,7 @@ pub fn upsert_route(conn: &Connection, input: ProxyRouteInput) -> Result<ProxyRo
                 rewrite,
                 priority,
                 enabled,
+                lb_strategy,
                 id
             ],
         )
@@ -505,8 +582,8 @@ pub fn upsert_route(conn: &Connection, input: ProxyRouteInput) -> Result<ProxyRo
         conn.execute(
             "INSERT INTO proxy_route(
                 name, match_type, match_pattern, target_channel_id,
-                fallback_channel_ids_json, rewrite_model, priority, enabled
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                fallback_channel_ids_json, rewrite_model, priority, enabled, lb_strategy
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             params![
                 name,
                 match_type,
@@ -515,7 +592,8 @@ pub fn upsert_route(conn: &Connection, input: ProxyRouteInput) -> Result<ProxyRo
                 fb_json,
                 rewrite,
                 priority,
-                enabled
+                enabled,
+                lb_strategy
             ],
         )
         .map_err(|e| format!("创建路由失败: {e}"))?;
@@ -550,6 +628,10 @@ pub struct ProxyVirtualKey {
     pub daily_budget_usd: Option<f64>,
     pub monthly_budget_usd: Option<f64>,
     pub budget_action: String,
+    #[serde(default)]
+    pub allowed_models: Vec<String>,
+    #[serde(default)]
+    pub allowed_channel_ids: Vec<i64>,
     pub created_at: String,
     pub last_used_at: Option<String>,
 }
@@ -565,6 +647,8 @@ pub struct ProxyVirtualKeyInput {
     pub daily_budget_usd: Option<f64>,
     pub monthly_budget_usd: Option<f64>,
     pub budget_action: Option<String>,
+    pub allowed_models: Option<Vec<String>>,
+    pub allowed_channel_ids: Option<Vec<i64>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -575,6 +659,16 @@ pub struct CreatedVirtualKey {
 }
 
 fn row_to_vkey(r: &rusqlite::Row) -> rusqlite::Result<ProxyVirtualKey> {
+    let allowed_raw: Option<String> = r.get(12).unwrap_or(None);
+    let allowed_models: Vec<String> = allowed_raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    let allowed_ch_raw: Option<String> = r.get(13).unwrap_or(None);
+    let allowed_channel_ids: Vec<i64> = allowed_ch_raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
     Ok(ProxyVirtualKey {
         id: r.get(0)?,
         name: r.get(1)?,
@@ -586,6 +680,8 @@ fn row_to_vkey(r: &rusqlite::Row) -> rusqlite::Result<ProxyVirtualKey> {
         daily_budget_usd: r.get(7)?,
         monthly_budget_usd: r.get(8)?,
         budget_action: r.get(9)?,
+        allowed_models,
+        allowed_channel_ids,
         created_at: r.get(10)?,
         last_used_at: r.get(11)?,
     })
@@ -596,7 +692,7 @@ pub fn list_virtual_keys(conn: &Connection) -> Result<Vec<ProxyVirtualKey>, Stri
         .prepare(
             "SELECT id, name, key_prefix, source_tag, project, enabled,
                     rpm_limit, daily_budget_usd, monthly_budget_usd, budget_action,
-                    created_at, last_used_at
+                    created_at, last_used_at, allowed_models_json, allowed_channel_ids_json
              FROM proxy_virtual_key
              ORDER BY id DESC",
         )
@@ -620,7 +716,7 @@ pub fn find_virtual_key_by_plain(
     conn.query_row(
         "SELECT id, name, key_prefix, source_tag, project, enabled,
                 rpm_limit, daily_budget_usd, monthly_budget_usd, budget_action,
-                created_at, last_used_at
+                created_at, last_used_at, allowed_models_json, allowed_channel_ids_json
          FROM proxy_virtual_key
          WHERE key_hash = ?1",
         params![hash],
@@ -665,14 +761,39 @@ pub fn create_virtual_key(
         Some("block") => "block",
         _ => "warn",
     };
+    let allowed_clean: Vec<String> = input
+        .allowed_models
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let allowed_json = if allowed_clean.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(&allowed_clean).unwrap_or_else(|_| "[]".into()))
+    };
+    let allowed_ch_clean: Vec<i64> = input
+        .allowed_channel_ids
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|id| *id > 0)
+        .collect();
+    let allowed_ch_json = if allowed_ch_clean.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(&allowed_ch_clean).unwrap_or_else(|_| "[]".into()))
+    };
 
     conn.execute(
         "INSERT INTO proxy_virtual_key(
             name, key_hash, key_prefix, source_tag, project, enabled,
-            rpm_limit, daily_budget_usd, monthly_budget_usd, budget_action
-         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            rpm_limit, daily_budget_usd, monthly_budget_usd, budget_action,
+            allowed_models_json, allowed_channel_ids_json
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
         params![
-            name, hash, prefix, source_tag, project, enabled, rpm_limit, daily, monthly, action
+            name, hash, prefix, source_tag, project, enabled, rpm_limit, daily, monthly, action,
+            allowed_json, allowed_ch_json
         ],
     )
     .map_err(|e| format!("创建虚拟 Key 失败: {e}"))?;
@@ -715,14 +836,55 @@ pub fn update_virtual_key(
         Some("block") => "block",
         _ => "warn",
     };
+    let allowed_json = match input.allowed_models {
+        Some(list) => {
+            let clean: Vec<String> = list
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if clean.is_empty() {
+                None
+            } else {
+                Some(serde_json::to_string(&clean).unwrap_or_else(|_| "[]".into()))
+            }
+        }
+        None => conn
+            .query_row(
+                "SELECT allowed_models_json FROM proxy_virtual_key WHERE id = ?1",
+                params![id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .unwrap_or(None),
+    };
+
+    let allowed_ch_json = match input.allowed_channel_ids {
+        Some(list) => {
+            let clean: Vec<i64> = list.into_iter().filter(|cid| *cid > 0).collect();
+            if clean.is_empty() {
+                None
+            } else {
+                Some(serde_json::to_string(&clean).unwrap_or_else(|_| "[]".into()))
+            }
+        }
+        None => conn
+            .query_row(
+                "SELECT allowed_channel_ids_json FROM proxy_virtual_key WHERE id = ?1",
+                params![id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .unwrap_or(None),
+    };
 
     conn.execute(
         "UPDATE proxy_virtual_key
          SET name=?1, source_tag=?2, project=?3, enabled=?4,
-             rpm_limit=?5, daily_budget_usd=?6, monthly_budget_usd=?7, budget_action=?8
-         WHERE id=?9",
+             rpm_limit=?5, daily_budget_usd=?6, monthly_budget_usd=?7, budget_action=?8,
+             allowed_models_json=?9, allowed_channel_ids_json=?10
+         WHERE id=?11",
         params![
-            name, source_tag, project, enabled, rpm_limit, daily, monthly, action, id
+            name, source_tag, project, enabled, rpm_limit, daily, monthly, action,
+            allowed_json, allowed_ch_json, id
         ],
     )
     .map_err(|e| format!("更新虚拟 Key 失败: {e}"))?;
@@ -1062,4 +1224,79 @@ pub fn metrics_24h(conn: &Connection) -> Result<GatewayMetrics, String> {
         },
     )
     .map_err(|e| e.to_string())
+}
+
+/// 渠道性能体检指标（速度 × 稳定性 × 价格）
+#[derive(Debug, Clone, Serialize)]
+pub struct ChannelHealthStat {
+    pub channel_id: Option<i64>,
+    pub channel_name: String,
+    pub total_requests: i64,
+    pub success_requests: i64,
+    pub success_rate: f64,
+    pub failover_count: i64,
+    pub avg_ttft_ms: Option<f64>,
+    pub avg_total_ms: Option<f64>,
+    pub total_tokens: i64,
+    pub total_cost_usd: f64,
+    pub cost_per_mtok_usd: Option<f64>,
+}
+
+pub fn channel_health_stats(conn: &Connection, hours: i64) -> Result<Vec<ChannelHealthStat>, String> {
+    let since = (chrono::Utc::now() - chrono::Duration::hours(hours.clamp(1, 24 * 90)))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let mut stmt = conn
+        .prepare(
+            "SELECT
+                channel_id,
+                COALESCE(channel_name, '未命名渠道'),
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN status_code >= 200 AND status_code < 400 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN failover_trace_json IS NOT NULL AND failover_trace_json != '[]' AND failover_trace_json != '' THEN 1 ELSE 0 END), 0),
+                AVG(CASE WHEN ttft_ms IS NOT NULL THEN ttft_ms END),
+                AVG(total_ms),
+                COALESCE(SUM(COALESCE(prompt_tokens, 0) + COALESCE(completion_tokens, 0)), 0),
+                COALESCE(SUM(COALESCE(cost_usd, 0.0)), 0.0)
+             FROM proxy_request_log
+             WHERE recorded_at >= ?1
+             GROUP BY channel_id, COALESCE(channel_name, '未命名渠道')
+             ORDER BY COUNT(*) DESC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![since], |r| {
+            let total: i64 = r.get(2)?;
+            let ok: i64 = r.get(3)?;
+            let tokens: i64 = r.get(7)?;
+            let cost: f64 = r.get(8)?;
+            let success_rate = if total > 0 {
+                (ok as f64 / total as f64) * 100.0
+            } else {
+                0.0
+            };
+            let cost_per_mtok_usd = if tokens > 0 && cost > 0.0 {
+                Some(cost / (tokens as f64 / 1_000_000.0))
+            } else {
+                None
+            };
+            Ok(ChannelHealthStat {
+                channel_id: r.get(0)?,
+                channel_name: r.get(1)?,
+                total_requests: total,
+                success_requests: ok,
+                success_rate,
+                failover_count: r.get(4)?,
+                avg_ttft_ms: r.get(5)?,
+                avg_total_ms: r.get(6)?,
+                total_tokens: tokens,
+                total_cost_usd: cost,
+                cost_per_mtok_usd,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item.map_err(|e| e.to_string())?);
+    }
+    Ok(out)
 }

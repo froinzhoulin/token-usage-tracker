@@ -4,10 +4,11 @@ use tauri::State;
 
 use crate::db::Db;
 use crate::gateway::store::{
-    self, CreatedVirtualKey, GatewayConfig, GatewayMetrics, ProxyChannel, ProxyChannelInput,
-    ProxyRequestLog, ProxyRoute, ProxyRouteInput, ProxyVirtualKey, ProxyVirtualKeyInput,
+    self, ChannelHealthStat, CreatedVirtualKey, GatewayConfig, GatewayMetrics, ProxyChannel,
+    ProxyChannelInput, ProxyRequestLog, ProxyRoute, ProxyRouteInput, ProxyVirtualKey,
+    ProxyVirtualKeyInput,
 };
-use crate::gateway::{ChannelPingResult, GatewayManager, GatewayStatus};
+use crate::gateway::{ChannelBalanceResult, ChannelPingResult, GatewayManager, GatewayStatus};
 
 #[tauri::command]
 pub fn gateway_status(gw: State<'_, GatewayManager>) -> GatewayStatus {
@@ -44,6 +45,15 @@ pub fn gateway_metrics(db: State<'_, Db>) -> Result<GatewayMetrics, String> {
     store::metrics_24h(&conn)
 }
 
+#[tauri::command]
+pub fn gateway_channel_health(
+    db: State<'_, Db>,
+    hours: Option<i64>,
+) -> Result<Vec<ChannelHealthStat>, String> {
+    let conn = db.lock().map_err(|e| e.to_string())?;
+    store::channel_health_stats(&conn, hours.unwrap_or(24))
+}
+
 // --- 上游渠道 ---
 
 #[tauri::command]
@@ -73,6 +83,14 @@ pub async fn gateway_ping_channel(
     id: i64,
 ) -> Result<ChannelPingResult, String> {
     gw.ping_channel_async(id).await
+}
+
+#[tauri::command]
+pub async fn gateway_check_balance(
+    gw: State<'_, GatewayManager>,
+    id: i64,
+) -> Result<ChannelBalanceResult, String> {
+    gw.check_channel_balance_async(id).await
 }
 
 // --- 路由规则 ---

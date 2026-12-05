@@ -49,6 +49,7 @@ pub struct UpstreamTarget {
     pub api_key_enc: Option<String>,
     pub provider_code: Option<String>,
     pub timeout_secs: u64,
+    pub weight: i64,
     pub extra_headers_json: Option<String>,
     pub source_hint: String,
 }
@@ -105,8 +106,35 @@ fn channel_to_target(s: &ProxyChannelSecret) -> UpstreamTarget {
         api_key_enc: s.api_key_enc.clone(),
         provider_code: s.channel.provider_code.clone(),
         timeout_secs: s.channel.timeout_secs.max(5) as u64,
+        weight: s.channel.weight.max(1),
         extra_headers_json: s.channel.extra_headers_json.clone(),
         source_hint,
+    }
+}
+
+/// 按渠道 weight 执行加权随机抽签，选出本次主渠道放在列表首位，其余依次作为 Failover 备选。
+fn apply_weighted_order(list: &mut Vec<UpstreamTarget>) {
+    if list.len() <= 1 {
+        return;
+    }
+    let total_w: i64 = list.iter().map(|t| t.weight.max(1)).sum();
+    if total_w <= 0 {
+        return;
+    }
+    use rand::Rng;
+    let mut pick = rand::thread_rng().gen_range(0..total_w);
+    let mut chosen = 0usize;
+    for (idx, item) in list.iter().enumerate() {
+        let w = item.weight.max(1);
+        if pick < w {
+            chosen = idx;
+            break;
+        }
+        pick -= w;
+    }
+    if chosen > 0 {
+        let primary = list.remove(chosen);
+        list.insert(0, primary);
     }
 }
 
@@ -202,6 +230,9 @@ pub fn resolve_route(
                     }
                 }
             }
+            if route.lb_strategy == "weighted" {
+                apply_weighted_order(&mut healthy_list);
+            }
             healthy_list.extend(cooled_list);
             if !healthy_list.is_empty() {
                 return RoutePlan {
@@ -243,6 +274,7 @@ pub fn resolve_route(
                 api_key_enc: None,
                 provider_code: Some("doubao".into()),
                 timeout_secs: 120,
+                weight: 1,
                 extra_headers_json: None,
                 source_hint: "doubao".into(),
             }],
@@ -295,6 +327,7 @@ pub fn resolve_route(
                     api_key_enc: None,
                     provider_code: Some(provider.into()),
                     timeout_secs: 120,
+                    weight: 1,
                     extra_headers_json: None,
                     source_hint: "proxy".into(),
                 }],
@@ -402,6 +435,7 @@ pub fn resolve_route(
             api_key_enc: None,
             provider_code,
             timeout_secs: 120,
+            weight: 1,
             extra_headers_json: None,
             source_hint,
         }],

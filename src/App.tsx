@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react'
 import {
   CalendarClock,
   CircleDollarSign,
@@ -23,11 +23,7 @@ import {
   type SettingsView,
 } from './api/client'
 import TitleBar from './components/TitleBar'
-import Dashboard, { type AnalyticsView } from './pages/Dashboard'
-import Records from './pages/Records'
-import CollectPage from './pages/CollectPage'
-import ProxyGatewayPage from './pages/ProxyGatewayPage'
-import SettingsPage from './pages/Settings'
+import type { AnalyticsView } from './pages/Dashboard'
 import {
   applyTheme,
   getStoredTheme,
@@ -35,6 +31,12 @@ import {
   type ThemeMode,
 } from './utils/theme'
 import './styles/global.css'
+
+const Dashboard = lazy(() => import('./pages/Dashboard'))
+const Records = lazy(() => import('./pages/Records'))
+const CollectPage = lazy(() => import('./pages/CollectPage'))
+const ProxyGatewayPage = lazy(() => import('./pages/ProxyGatewayPage'))
+const SettingsPage = lazy(() => import('./pages/Settings'))
 
 type MainTab = 'analytics' | 'gateway' | 'records' | 'collect' | 'settings'
 
@@ -180,17 +182,25 @@ export default function App() {
 
         <div className="main-area">
           <main className="content">
-            {tab === 'analytics' && (
-              <Dashboard
-                view={analyticsView}
-                onChangeView={setAnalyticsView}
-                onOpenSettings={() => setTab('settings')}
-              />
-            )}
-            {tab === 'gateway' && <ProxyGatewayPage />}
-            {tab === 'records' && <Records />}
-            {tab === 'collect' && <CollectPage />}
-            {tab === 'settings' && <SettingsPage />}
+            <Suspense
+              fallback={
+                <div className="page" style={{ padding: 28 }}>
+                  <div className="muted" style={{ fontSize: 13 }}>正在加载模块...</div>
+                </div>
+              }
+            >
+              {tab === 'analytics' && (
+                <Dashboard
+                  view={analyticsView}
+                  onChangeView={setAnalyticsView}
+                  onOpenSettings={() => setTab('settings')}
+                />
+              )}
+              {tab === 'gateway' && <ProxyGatewayPage />}
+              {tab === 'records' && <Records />}
+              {tab === 'collect' && <CollectPage />}
+              {tab === 'settings' && <SettingsPage />}
+            </Suspense>
           </main>
 
           {health && !health.db_ready && inTauri() && (

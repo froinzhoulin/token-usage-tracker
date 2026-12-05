@@ -1,4 +1,5 @@
 pub mod antigravity_watcher;
+pub mod autostart;
 pub mod claude_code_watcher;
 pub mod codex_watcher;
 pub mod collector;
@@ -11,6 +12,7 @@ pub mod gateway;
 pub mod hermes_watcher;
 pub mod ide_watchers;
 pub mod mimo_watcher;
+pub mod notifier;
 pub mod proxy;
 pub mod watcher_support;
 pub mod workbuddy_watcher;
@@ -18,7 +20,9 @@ pub mod zcode_watcher;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::Manager;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Manager, WindowEvent};
 
 pub fn run() {
     tauri::Builder::default()
@@ -39,6 +43,63 @@ pub fn run() {
                 let gw_mgr = gateway::GatewayManager::new(shared_conn)
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
                 app.manage(gw_mgr);
+            }
+
+            // 创建系统托盘（支持常驻后台保持反向代理与自动采集不断连）
+            {
+                let show_i = MenuItem::with_id(app, "tray_show", "显示主窗口", true, None::<&str>)?;
+                let reload_i = MenuItem::with_id(app, "tray_reload_gw", "重载反向代理网关", true, None::<&str>)?;
+                let quit_i = MenuItem::with_id(app, "tray_quit", "彻底退出", true, None::<&str>)?;
+                let menu = Menu::with_items(app, &[&show_i, &reload_i, &quit_i])?;
+
+                let mut tray_builder = TrayIconBuilder::with_id("main_tray")
+                    .tooltip("Token Usage Tracker · 本地用量与安全 API 网关")
+                    .menu(&menu)
+                    .show_menu_on_left_click(false)
+                    .on_menu_event(|app_handle, event| match event.id.as_ref() {
+                        "tray_show" => {
+                            if let Some(win) = app_handle.get_webview_window("main") {
+                                let _ = win.unminimize();
+                                let _ = win.show();
+                                let _ = win.set_focus();
+                            }
+                        }
+                        "tray_reload_gw" => {
+                            if let Some(gw) = app_handle.try_state::<gateway::GatewayManager>() {
+                                let _ = gw.reload();
+                            }
+                        }
+                        "tray_quit" => {
+                            app_handle.exit(0);
+                        }
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            let app_handle = tray.app_handle();
+                            if let Some(win) = app_handle.get_webview_window("main") {
+                                let _ = win.unminimize();
+                                let _ = win.show();
+                                let _ = win.set_focus();
+                            }
+                        }
+                    });
+                if let Some(icon) = app.default_window_icon().cloned() {
+                    tray_builder = tray_builder.icon(icon);
+                }
+                let _ = tray_builder.build(app);
+
+                // 若通过开机自启 --minimized 启动，静默驻留托盘不弹窗口
+                if std::env::args().any(|a| a == "--minimized") {
+                    if let Some(win) = app.get_webview_window("main") {
+                        let _ = win.hide();
+                    }
+                }
             }
 
             // 启动 DSH 本机用量自动检测
@@ -324,6 +385,28 @@ pub fn run() {
 
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let close_to_tray = window
+                    .app_handle()
+                    .try_state::<db::Db>()
+                    .and_then(|db| {
+                        let conn = db.lock().ok()?;
+                        conn.query_row(
+                            "SELECT value FROM kv_settings WHERE key = 'close_to_tray'",
+                            [],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .ok()
+                    })
+                    .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                    .unwrap_or(true);
+                if close_to_tray {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             commands::collector_status::collector_status,
             commands::health::health,
@@ -342,6 +425,7 @@ pub fn run() {
             commands::price::list_prices,
             commands::price::upsert_custom_price,
             commands::price::recompute_missing_costs,
+            commands::price::sync_prices_from_url,
             commands::import_::preview_csv,
             commands::import_::import_csv,
             commands::export::export_data,
@@ -349,8 +433,13 @@ pub fn run() {
             commands::export::write_binary_file,
             commands::settings::get_settings,
             commands::settings::set_settings,
+            commands::settings::send_test_notification,
+            commands::settings::check_app_update,
             commands::settings::backup_db,
             commands::settings::restore_db,
+            commands::agent_config::agent_config_status,
+            commands::agent_config::agent_apply_config,
+            commands::agent_config::agent_rollback_config,
             commands::claude_code::claude_code_status,
             commands::codex::codex_status,
             commands::workbuddy::workbuddy_status,
@@ -367,10 +456,12 @@ pub fn run() {
             commands::gateway::gateway_save_config,
             commands::gateway::gateway_reload,
             commands::gateway::gateway_metrics,
+            commands::gateway::gateway_channel_health,
             commands::gateway::gateway_list_channels,
             commands::gateway::gateway_upsert_channel,
             commands::gateway::gateway_delete_channel,
             commands::gateway::gateway_ping_channel,
+            commands::gateway::gateway_check_balance,
             commands::gateway::gateway_list_routes,
             commands::gateway::gateway_upsert_route,
             commands::gateway::gateway_delete_route,

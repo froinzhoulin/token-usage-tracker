@@ -31,8 +31,9 @@ use super::auth::{self, AuthContext};
 use super::crypto;
 use super::guard::{self, GuardDecision, RateLimiter};
 use super::protocol::translate::{
-    anthropic_req_to_openai, anthropic_resp_to_openai, openai_req_to_anthropic,
-    openai_resp_to_anthropic, AnthropicToOpenAiStream, OpenAiToAnthropicStream,
+    anthropic_req_to_openai, anthropic_resp_to_openai, gemini_resp_to_openai,
+    openai_req_to_anthropic, openai_req_to_gemini, openai_resp_to_anthropic,
+    AnthropicToOpenAiStream, GeminiToOpenAiStream, OpenAiToAnthropicStream,
 };
 use super::protocol::{
     anthropic, detect_client_protocol, gemini, inspect_request_meta, openai,
@@ -49,6 +50,7 @@ pub struct GatewayAppState {
     pub http: reqwest::Client,
     pub limiter: Arc<RateLimiter>,
     pub health: Arc<ChannelHealth>,
+    pub key_cursor: Arc<Mutex<HashMap<i64, usize>>>,
 }
 
 pub fn build_router(state: GatewayAppState) -> Router {
@@ -56,6 +58,9 @@ pub fn build_router(state: GatewayAppState) -> Router {
         .route("/", get(handle_root))
         .route("/api/v1/ping", get(handle_ping))
         .route("/api/v1/usage", post(handle_usage_report).options(handle_options))
+        .route("/mcp", post(handle_mcp_rpc).options(handle_options))
+        .route("/v1/models", get(handle_list_models).options(handle_options))
+        .route("/models", get(handle_list_models).options(handle_options))
         .fallback(any(handle_proxy_request))
         .with_state(state)
 }
@@ -109,6 +114,8 @@ async fn handle_root() -> Response {
         "endpoints": {
             "ping": "GET /api/v1/ping",
             "usage_report": "POST /api/v1/usage",
+            "mcp": "POST /mcp",
+            "models": "GET /v1/models",
             "openai": "/v1/chat/completions",
             "anthropic": "/v1/messages",
             "gemini": "/gemini/v1beta/models/{model}:generateContent",
@@ -224,6 +231,139 @@ async fn handle_usage_report(State(state): State<GatewayAppState>, body: Bytes) 
     }
 }
 
+/// 内置只读 MCP Server 端点（`POST /mcp`，遵循 JSON-RPC 2.0）
+async fn handle_mcp_rpc(State(state): State<GatewayAppState>, req: Request) -> Response {
+    let headers = req.headers().clone();
+    let query = req.uri().query().map(|q| q.to_string());
+    let body = match axum::body::to_bytes(req.into_body(), 1024 * 1024).await {
+        Ok(b) => b,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, &format!("读取请求体失败: {e}")),
+    };
+    let conn = state.conn.lock().unwrap_or_else(|e| e.into_inner());
+    let cfg = store::load_config(&conn);
+    if let Err((code, msg)) = auth::authenticate(&conn, &cfg.bind_addr, &headers, query.as_deref()) {
+        let status = StatusCode::from_u16(code).unwrap_or(StatusCode::UNAUTHORIZED);
+        return json_error(status, &msg);
+    }
+    let resp_val = super::mcp::handle_rpc(&conn, &body);
+    with_cors(
+        (
+            StatusCode::OK,
+            [(
+                HeaderName::from_static("content-type"),
+                HeaderValue::from_static("application/json; charset=utf-8"),
+            )],
+            resp_val.to_string(),
+        )
+            .into_response(),
+    )
+}
+
+/// 聚合 `GET /v1/models`：汇总已启用渠道缓存的模型与精确路由模型，供 OpenCode/Cursor/Cline 等 Agent 自动发现。
+/// 若本地尚未配置任何渠道模型，则回退透传到上游。
+async fn handle_list_models(State(state): State<GatewayAppState>, req: Request) -> Response {
+    let headers = req.headers().clone();
+    let query = req.uri().query().map(|q| q.to_string());
+
+    let aggregated: Result<Vec<(String, String)>, Response> = {
+        let conn = state.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = store::load_config(&conn);
+        if !cfg.enabled {
+            Err(json_error(StatusCode::SERVICE_UNAVAILABLE, "反向代理网关当前已暂停"))
+        } else {
+            match auth::authenticate(&conn, &cfg.bind_addr, &headers, query.as_deref()) {
+                Err((code, msg)) => {
+                    let status = StatusCode::from_u16(code).unwrap_or(StatusCode::UNAUTHORIZED);
+                    Err(json_error(status, &msg))
+                }
+                Ok(auth_ctx) => {
+                    let allowed_patterns: Vec<String> = auth_ctx
+                        .virtual_key()
+                        .map(|vk| vk.allowed_models.clone())
+                        .unwrap_or_default();
+                    let channels = store::list_channels(&conn).unwrap_or_default();
+                    let routes = store::list_routes(&conn).unwrap_or_default();
+                    let mut seen = std::collections::BTreeMap::<String, String>::new();
+
+                    for ch in channels.iter().filter(|c| c.enabled) {
+                        let owner = ch
+                            .provider_code
+                            .clone()
+                            .unwrap_or_else(|| ch.slug.clone());
+                        for m in &ch.models {
+                            let id = m.trim();
+                            if !id.is_empty() {
+                                seen.entry(id.to_string()).or_insert_with(|| owner.clone());
+                            }
+                        }
+                    }
+                    for rt in routes.iter().filter(|r| r.enabled) {
+                        if rt.match_type == "model_exact" {
+                            let id = rt.match_pattern.trim();
+                            if !id.is_empty() {
+                                seen.entry(id.to_string()).or_insert_with(|| "route".to_string());
+                            }
+                        }
+                        if let Some(ref rw) = rt.rewrite_model {
+                            let id = rw.trim();
+                            if !id.is_empty() {
+                                seen.entry(id.to_string()).or_insert_with(|| "route".to_string());
+                            }
+                        }
+                    }
+                    let filtered: Vec<(String, String)> = if allowed_patterns.is_empty() {
+                        seen.into_iter().collect()
+                    } else {
+                        seen.into_iter()
+                            .filter(|(id, _)| {
+                                allowed_patterns
+                                    .iter()
+                                    .any(|pat| router::glob_match(pat, id))
+                            })
+                            .collect()
+                    };
+                    Ok(filtered)
+                }
+            }
+        }
+    };
+
+    match aggregated {
+        Err(resp) => resp,
+        Ok(items) if !items.is_empty() => {
+            let now = chrono::Utc::now().timestamp();
+            let data: Vec<Value> = items
+                .into_iter()
+                .map(|(id, owned_by)| {
+                    json!({
+                        "id": id,
+                        "object": "model",
+                        "created": now,
+                        "owned_by": owned_by,
+                    })
+                })
+                .collect();
+            let body = json!({
+                "object": "list",
+                "data": data,
+            })
+            .to_string();
+            with_cors(
+                (
+                    StatusCode::OK,
+                    [(
+                        HeaderName::from_static("content-type"),
+                        HeaderValue::from_static("application/json; charset=utf-8"),
+                    )],
+                    body,
+                )
+                    .into_response(),
+            )
+        }
+        Ok(_) => handle_proxy_request(State(state), req).await,
+    }
+}
+
 /// 反向代理主入口
 async fn handle_proxy_request(State(state): State<GatewayAppState>, req: Request) -> Response {
     if req.method() == Method::OPTIONS {
@@ -275,6 +415,16 @@ async fn handle_proxy_request(State(state): State<GatewayAppState>, req: Request
 
         let guard_decision = guard::evaluate(&conn, &state.limiter, &cfg, auth_ctx.virtual_key());
         if let GuardDecision::Block(reason) = guard_decision {
+            let dedup = format!(
+                "guard_block:{}",
+                auth_ctx.virtual_key().map(|k| k.id).unwrap_or(0)
+            );
+            crate::notifier::notify_if_enabled(
+                &conn,
+                Some(&dedup),
+                "Token Usage Tracker · 预算/限流已拦截",
+                &reason,
+            );
             log_rejected_request(
                 &conn,
                 &req_id,
@@ -287,6 +437,18 @@ async fn handle_proxy_request(State(state): State<GatewayAppState>, req: Request
                 &reason,
             );
             return json_error(StatusCode::TOO_MANY_REQUESTS, &reason);
+        }
+        if let GuardDecision::Warn(ref warn_msg) = guard_decision {
+            let dedup = format!(
+                "guard_warn:{}",
+                auth_ctx.virtual_key().map(|k| k.id).unwrap_or(0)
+            );
+            crate::notifier::notify_if_enabled(
+                &conn,
+                Some(&dedup),
+                "Token Usage Tracker · 预算预警",
+                warn_msg,
+            );
         }
 
         // 先用粗略路径识别模型，以便模型路由规则生效
@@ -307,6 +469,38 @@ async fn handle_proxy_request(State(state): State<GatewayAppState>, req: Request
             (req_model, is_stream)
         };
 
+        // 虚拟 Key 模型白名单校验（allowed_models 非空时启用，支持精确名与 * 通配符）
+        if let Some(vk) = auth_ctx.virtual_key() {
+            if !vk.allowed_models.is_empty() {
+                if let Some(ref m) = final_model {
+                    let permitted = vk
+                        .allowed_models
+                        .iter()
+                        .any(|pat| router::glob_match(pat, m));
+                    if !permitted {
+                        let msg = format!(
+                            "虚拟 Key「{}」未授权调用模型 {}（白名单: {}）",
+                            vk.name,
+                            m,
+                            vk.allowed_models.join(", ")
+                        );
+                        log_rejected_request(
+                            &conn,
+                            &req_id,
+                            &recorded_at,
+                            Some(vk),
+                            client_proto.as_str(),
+                            Some(m.as_str()),
+                            403,
+                            started_at.elapsed().as_millis() as i64,
+                            &msg,
+                        );
+                        return json_error(StatusCode::FORBIDDEN, &msg);
+                    }
+                }
+            }
+        }
+
         (
             cfg,
             auth_ctx,
@@ -322,6 +516,45 @@ async fn handle_proxy_request(State(state): State<GatewayAppState>, req: Request
         return json_error(StatusCode::BAD_GATEWAY, "没有可用的上游渠道");
     }
 
+    // 虚拟 Key 允许的渠道白名单过滤
+    let candidates: Vec<UpstreamTarget> = if let Some(vk) = auth_ctx.virtual_key() {
+        if !vk.allowed_channel_ids.is_empty() {
+            let filtered: Vec<UpstreamTarget> = route_plan
+                .candidates
+                .into_iter()
+                .filter(|t| {
+                    t.channel_id
+                        .map(|cid| vk.allowed_channel_ids.contains(&cid))
+                        .unwrap_or(false)
+                })
+                .collect();
+            if filtered.is_empty() {
+                let msg = format!(
+                    "虚拟 Key「{}」未授权访问当前路由匹配的渠道",
+                    vk.name
+                );
+                let conn = state.conn.lock().unwrap_or_else(|e| e.into_inner());
+                log_rejected_request(
+                    &conn,
+                    &req_id,
+                    &recorded_at,
+                    Some(vk),
+                    client_proto.as_str(),
+                    requested_model.as_deref(),
+                    403,
+                    started_at.elapsed().as_millis() as i64,
+                    &msg,
+                );
+                return json_error(StatusCode::FORBIDDEN, &msg);
+            }
+            filtered
+        } else {
+            route_plan.candidates
+        }
+    } else {
+        route_plan.candidates
+    };
+
     let captured_req_body = if cfg.capture_payload {
         Some(String::from_utf8_lossy(&body_bytes).to_string())
     } else {
@@ -333,21 +566,24 @@ async fn handle_proxy_request(State(state): State<GatewayAppState>, req: Request
         _ => None,
     };
 
-    // 2. 按优先级遍历候选渠道（支持 429/5xx/网络异常 自动 Failover）
+    // 2. 按优先级遍历候选渠道（支持同渠道多 Key 轮询与 429 自动换 Key，再触发跨渠道 Failover）
     let mut failover_trace: Vec<String> = Vec::new();
-    let total_candidates = route_plan.candidates.len();
+    let total_candidates = candidates.len();
 
-    for (attempt_idx, target) in route_plan.candidates.iter().enumerate() {
-        let is_last = attempt_idx + 1 >= total_candidates;
+    for (attempt_idx, target) in candidates.iter().enumerate() {
+        let is_last_channel = attempt_idx + 1 >= total_candidates;
         let upstream_proto = Protocol::from_str(&target.protocol);
         let translated = client_proto != upstream_proto
             && matches!(
                 (client_proto, upstream_proto),
-                (Protocol::Anthropic, Protocol::OpenAI) | (Protocol::OpenAI, Protocol::Anthropic)
+                (Protocol::Anthropic, Protocol::OpenAI)
+                    | (Protocol::OpenAI, Protocol::Anthropic)
+                    | (Protocol::OpenAI, Protocol::Gemini)
+                    | (Protocol::Anthropic, Protocol::Gemini)
             );
 
         // 构造目标路径与请求体
-        let (upstream_path, out_body, actual_model) = match prepare_upstream_payload(
+        let (upstream_path, out_body, actual_model, extra_query) = match prepare_upstream_payload(
             client_proto,
             upstream_proto,
             &route_plan.effective_path,
@@ -373,12 +609,12 @@ async fn handle_proxy_request(State(state): State<GatewayAppState>, req: Request
             }
         };
 
-        // 解析上游 API Key（优先渠道加密托管 Key，其次透传客户端 Key）
-        let upstream_key = match resolve_upstream_key(target, &auth_ctx) {
-            Ok(k) => k,
+        // 解析上游 API Key 池（支持多 Key 轮询与 429 换 Key 重试）
+        let key_pool = match resolve_upstream_key_pool(target, &auth_ctx, &state.key_cursor) {
+            Ok(pool) => pool,
             Err(e) => {
                 failover_trace.push(format!("{}: 密钥解密失败({e})", target.channel_name));
-                if is_last {
+                if is_last_channel {
                     return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e);
                 }
                 continue;
@@ -386,43 +622,233 @@ async fn handle_proxy_request(State(state): State<GatewayAppState>, req: Request
         };
 
         // 对 Gemini 清理 query 里的本地虚拟 key 参数（避免泄露给上游）
-        let clean_query = if matches!(auth_ctx, AuthContext::VirtualKey(_)) {
+        let base_query = if matches!(auth_ctx, AuthContext::VirtualKey(_)) {
             strip_query_key(query.as_deref())
         } else {
             query.clone()
         };
-        let url = router::build_upstream_url(&target.base_url, &upstream_path, clean_query.as_deref());
+        let final_query = match (base_query, extra_query) {
+            (Some(a), Some(b)) => Some(format!("{a}&{b}")),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let url = router::build_upstream_url(&target.base_url, &upstream_path, final_query.as_deref());
 
-        let mut req_builder = state
-            .http
-            .request(method.clone(), &url)
-            .timeout(Duration::from_secs(target.timeout_secs));
+        let pool_len = key_pool.len();
+        for (k_idx, upstream_key_opt) in key_pool.into_iter().enumerate() {
+            let is_last_key = k_idx + 1 >= pool_len;
+            let is_last = is_last_channel && is_last_key;
 
-        // 注入协议头与透传安全头
-        req_builder = attach_upstream_headers(
-            req_builder,
-            &headers,
-            upstream_proto,
-            upstream_key.as_deref(),
-            target.extra_headers_json.as_deref(),
-        );
+            let mut req_builder = state
+                .http
+                .request(method.clone(), &url)
+                .timeout(Duration::from_secs(target.timeout_secs));
 
-        if !out_body.is_empty() {
-            req_builder = req_builder.body(out_body);
-        }
+            // 注入协议头与透传安全头
+            req_builder = attach_upstream_headers(
+                req_builder,
+                &headers,
+                upstream_proto,
+                upstream_key_opt.as_deref(),
+                target.extra_headers_json.as_deref(),
+            );
 
-        let upstream_resp = match req_builder.send().await {
-            Ok(r) => r,
-            Err(e) => {
-                let err_msg = format!("{}: 网络/超时错误({e})", target.channel_name);
-                failover_trace.push(err_msg.clone());
+            if !out_body.is_empty() {
+                req_builder = req_builder.body(out_body.clone());
+            }
+
+            let upstream_resp = match req_builder.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    let err_msg = format!("{}: 网络/超时错误({e})", target.channel_name);
+                    failover_trace.push(err_msg.clone());
+                    if let Some(cid) = target.channel_id {
+                        state.health.mark_unhealthy(cid, 30);
+                    }
+                    if !is_last_channel {
+                        break;
+                    }
+                    let conn = state.conn.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = store::insert_request_log(
+                        &conn,
+                        &NewProxyLog {
+                            request_id: req_id,
+                            recorded_at,
+                            virtual_key_id: auth_ctx.virtual_key().map(|k| k.id),
+                            virtual_key_name: auth_ctx.virtual_key().map(|k| k.name.clone()),
+                            client_protocol: client_proto.as_str().into(),
+                            upstream_protocol: upstream_proto.as_str().into(),
+                            translated,
+                            channel_id: target.channel_id,
+                            channel_name: Some(target.channel_name.clone()),
+                            requested_model,
+                            actual_model,
+                            status_code: 502,
+                            is_stream,
+                            ttft_ms: None,
+                            total_ms: started_at.elapsed().as_millis() as i64,
+                            error_message: Some(err_msg.clone()),
+                            failover_trace,
+                            req_body: captured_req_body,
+                            ..Default::default()
+                        },
+                    );
+                    return json_error(StatusCode::BAD_GATEWAY, &format!("上游请求失败: {err_msg}"));
+                }
+            };
+
+            let status = upstream_resp.status();
+            let status_u16 = status.as_u16();
+
+            // 同渠道多 Key：遇到 429/401/403 且池中还有其它 Key → 立即轮换下一把 Key
+            if matches!(status_u16, 429 | 401 | 403) && !is_last_key {
+                failover_trace.push(format!(
+                    "{}: Key#{} HTTP {status_u16}，自动轮换下一把 Key",
+                    target.channel_name,
+                    k_idx + 1
+                ));
+                continue;
+            }
+
+            // 遇到 429 或 5xx 且还有备用渠道 → 冷却并自动 Failover
+            if (status_u16 == 429 || status_u16 >= 500) && !is_last {
+                let trace_msg = format!("{}: HTTP {status_u16} 触发切换", target.channel_name);
+                failover_trace.push(trace_msg.clone());
                 if let Some(cid) = target.channel_id {
                     state.health.mark_unhealthy(cid, 30);
                 }
-                if !is_last {
-                    continue;
+                if let Ok(conn) = state.conn.lock() {
+                    let dedup = format!("failover:{}:{status_u16}", target.channel_name);
+                    crate::notifier::notify_if_enabled(
+                        &conn,
+                        Some(&dedup),
+                        "Token Usage Tracker · 上游故障切换",
+                        &format!("{trace_msg}，已自动切往备用渠道"),
+                    );
                 }
+                break;
+            }
+
+            if status.is_success() {
+                if let Some(cid) = target.channel_id {
+                    state.health.mark_healthy(cid);
+                }
+            }
+
+            // 3A. 流式响应处理（SSE 实时透传或实时双向转换）
+            let resp_ct = upstream_resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_sse_resp =
+                status.is_success() && (is_stream || resp_ct.contains("text/event-stream"));
+
+            if is_sse_resp {
+                return handle_streaming_response(
+                    state.clone(),
+                    upstream_resp,
+                    StreamContext {
+                        req_id,
+                        recorded_at,
+                        started_at,
+                        auth_ctx,
+                        client_proto,
+                        upstream_proto,
+                        translated,
+                        target: target.clone(),
+                        requested_model,
+                        actual_model,
+                        failover_trace,
+                        capture_payload: cfg.capture_payload,
+                        captured_req_body,
+                        guard_warn_note,
+                    },
+                );
+            }
+
+            // 3B. 非流式响应处理
+            let resp_headers = upstream_resp.headers().clone();
+            let resp_bytes = match upstream_resp.bytes().await {
+                Ok(b) => b,
+                Err(e) => {
+                    return json_error(StatusCode::BAD_GATEWAY, &format!("读取上游响应失败: {e}"));
+                }
+            };
+
+            let (final_bytes, usage) = if status.is_success() && translated {
+                match (client_proto, upstream_proto) {
+                    (Protocol::Anthropic, Protocol::OpenAI) => {
+                        match openai_resp_to_anthropic(&resp_bytes, requested_model.as_deref()) {
+                            Ok(pair) => pair,
+                            Err(_) => (resp_bytes.to_vec(), ExtractedUsage::default()),
+                        }
+                    }
+                    (Protocol::OpenAI, Protocol::Anthropic) => {
+                        match anthropic_resp_to_openai(&resp_bytes, requested_model.as_deref()) {
+                            Ok(pair) => pair,
+                            Err(_) => (resp_bytes.to_vec(), ExtractedUsage::default()),
+                        }
+                    }
+                    (Protocol::OpenAI, Protocol::Gemini) => {
+                        match gemini_resp_to_openai(&resp_bytes, requested_model.as_deref()) {
+                            Ok(pair) => pair,
+                            Err(_) => (resp_bytes.to_vec(), ExtractedUsage::default()),
+                        }
+                    }
+                    (Protocol::Anthropic, Protocol::Gemini) => {
+                        match gemini_resp_to_openai(&resp_bytes, requested_model.as_deref()) {
+                            Ok((oai_bytes, g_usage)) => {
+                                match openai_resp_to_anthropic(&oai_bytes, requested_model.as_deref()) {
+                                    Ok((ant_bytes, _)) => (ant_bytes, g_usage),
+                                    Err(_) => (oai_bytes, g_usage),
+                                }
+                            }
+                            Err(_) => (resp_bytes.to_vec(), ExtractedUsage::default()),
+                        }
+                    }
+                    _ => (resp_bytes.to_vec(), ExtractedUsage::default()),
+                }
+            } else {
+                let u = serde_json::from_slice::<Value>(&resp_bytes)
+                    .ok()
+                    .and_then(|v| parse_usage_by_protocol(upstream_proto, &v))
+                    .unwrap_or_default();
+                (resp_bytes.to_vec(), u)
+            };
+
+            let total_ms = started_at.elapsed().as_millis() as i64;
+            let err_msg = if status.is_success() {
+                guard_warn_note
+            } else {
+                Some(
+                    String::from_utf8_lossy(&resp_bytes)
+                        .chars()
+                        .take(400)
+                        .collect(),
+                )
+            };
+
+            let captured_resp = if cfg.capture_payload {
+                Some(String::from_utf8_lossy(&final_bytes).to_string())
+            } else {
+                None
+            };
+
+            {
                 let conn = state.conn.lock().unwrap_or_else(|e| e.into_inner());
+                let cost_usd = record_usage_and_estimate(
+                    &conn,
+                    &usage,
+                    actual_model.as_deref().or(requested_model.as_deref()),
+                    target,
+                    &auth_ctx,
+                    &req_id,
+                    &recorded_at,
+                    translated,
+                );
                 let _ = store::insert_request_log(
                     &conn,
                     &NewProxyLog {
@@ -436,183 +862,42 @@ async fn handle_proxy_request(State(state): State<GatewayAppState>, req: Request
                         channel_id: target.channel_id,
                         channel_name: Some(target.channel_name.clone()),
                         requested_model,
-                        actual_model,
-                        status_code: 502,
-                        is_stream,
-                        ttft_ms: None,
-                        total_ms: started_at.elapsed().as_millis() as i64,
-                        error_message: Some(err_msg.clone()),
+                        actual_model: usage.model.or(actual_model),
+                        status_code: status_u16 as i64,
+                        is_stream: false,
+                        ttft_ms: Some(total_ms),
+                        total_ms,
+                        prompt_tokens: usage.prompt_tokens,
+                        completion_tokens: usage.completion_tokens,
+                        cached_tokens: usage.cached_tokens,
+                        cost_usd,
+                        error_message: err_msg,
                         failover_trace,
                         req_body: captured_req_body,
-                        ..Default::default()
+                        resp_body: captured_resp,
                     },
                 );
-                return json_error(StatusCode::BAD_GATEWAY, &format!("上游请求失败: {err_msg}"));
             }
-        };
 
-        let status = upstream_resp.status();
-        let status_u16 = status.as_u16();
-
-        // 遇到 429 或 5xx 且还有备用渠道 → 冷却并自动 Failover
-        if (status_u16 == 429 || status_u16 >= 500) && !is_last {
-            failover_trace.push(format!("{}: HTTP {status_u16} 触发切换", target.channel_name));
-            if let Some(cid) = target.channel_id {
-                state.health.mark_unhealthy(cid, 30);
-            }
-            continue;
-        }
-
-        if status.is_success() {
-            if let Some(cid) = target.channel_id {
-                state.health.mark_healthy(cid);
-            }
-        }
-
-        // 3A. 流式响应处理（SSE 实时透传或实时双向转换）
-        let resp_ct = upstream_resp
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let is_sse_resp =
-            status.is_success() && (is_stream || resp_ct.contains("text/event-stream"));
-
-        if is_sse_resp {
-            return handle_streaming_response(
-                state.clone(),
-                upstream_resp,
-                StreamContext {
-                    req_id,
-                    recorded_at,
-                    started_at,
-                    auth_ctx,
-                    client_proto,
-                    upstream_proto,
-                    translated,
-                    target: target.clone(),
-                    requested_model,
-                    actual_model,
-                    failover_trace,
-                    capture_payload: cfg.capture_payload,
-                    captured_req_body,
-                    guard_warn_note,
-                },
-            );
-        }
-
-        // 3B. 非流式响应处理
-        let resp_headers = upstream_resp.headers().clone();
-        let resp_bytes = match upstream_resp.bytes().await {
-            Ok(b) => b,
-            Err(e) => {
-                return json_error(StatusCode::BAD_GATEWAY, &format!("读取上游响应失败: {e}"));
-            }
-        };
-
-        let (final_bytes, usage) = if status.is_success() && translated {
-            match (client_proto, upstream_proto) {
-                (Protocol::Anthropic, Protocol::OpenAI) => {
-                    match openai_resp_to_anthropic(&resp_bytes, requested_model.as_deref()) {
-                        Ok(pair) => pair,
-                        Err(_) => (resp_bytes.to_vec(), ExtractedUsage::default()),
-                    }
+            let mut builder = Response::builder().status(status);
+            for (k, v) in resp_headers.iter() {
+                let name = k.as_str().to_ascii_lowercase();
+                if matches!(
+                    name.as_str(),
+                    "transfer-encoding" | "content-length" | "connection" | "content-encoding"
+                ) {
+                    continue;
                 }
-                (Protocol::OpenAI, Protocol::Anthropic) => {
-                    match anthropic_resp_to_openai(&resp_bytes, requested_model.as_deref()) {
-                        Ok(pair) => pair,
-                        Err(_) => (resp_bytes.to_vec(), ExtractedUsage::default()),
-                    }
-                }
-                _ => (resp_bytes.to_vec(), ExtractedUsage::default()),
+                builder = builder.header(k, v);
             }
-        } else {
-            let u = serde_json::from_slice::<Value>(&resp_bytes)
-                .ok()
-                .and_then(|v| parse_usage_by_protocol(upstream_proto, &v))
-                .unwrap_or_default();
-            (resp_bytes.to_vec(), u)
-        };
-
-        let total_ms = started_at.elapsed().as_millis() as i64;
-        let err_msg = if status.is_success() {
-            guard_warn_note
-        } else {
-            Some(
-                String::from_utf8_lossy(&resp_bytes)
-                    .chars()
-                    .take(400)
-                    .collect(),
-            )
-        };
-
-        let captured_resp = if cfg.capture_payload {
-            Some(String::from_utf8_lossy(&final_bytes).to_string())
-        } else {
-            None
-        };
-
-        {
-            let conn = state.conn.lock().unwrap_or_else(|e| e.into_inner());
-            let cost_usd = record_usage_and_estimate(
-                &conn,
-                &usage,
-                actual_model.as_deref().or(requested_model.as_deref()),
-                target,
-                &auth_ctx,
-                &req_id,
-                &recorded_at,
-                translated,
-            );
-            let _ = store::insert_request_log(
-                &conn,
-                &NewProxyLog {
-                    request_id: req_id,
-                    recorded_at,
-                    virtual_key_id: auth_ctx.virtual_key().map(|k| k.id),
-                    virtual_key_name: auth_ctx.virtual_key().map(|k| k.name.clone()),
-                    client_protocol: client_proto.as_str().into(),
-                    upstream_protocol: upstream_proto.as_str().into(),
-                    translated,
-                    channel_id: target.channel_id,
-                    channel_name: Some(target.channel_name.clone()),
-                    requested_model,
-                    actual_model: usage.model.or(actual_model),
-                    status_code: status_u16 as i64,
-                    is_stream: false,
-                    ttft_ms: Some(total_ms),
-                    total_ms,
-                    prompt_tokens: usage.prompt_tokens,
-                    completion_tokens: usage.completion_tokens,
-                    cached_tokens: usage.cached_tokens,
-                    cost_usd,
-                    error_message: err_msg,
-                    failover_trace,
-                    req_body: captured_req_body,
-                    resp_body: captured_resp,
-                },
-            );
-        }
-
-        let mut builder = Response::builder().status(status);
-        for (k, v) in resp_headers.iter() {
-            let name = k.as_str().to_ascii_lowercase();
-            if matches!(
-                name.as_str(),
-                "transfer-encoding" | "content-length" | "connection" | "content-encoding"
-            ) {
-                continue;
+            if translated {
+                builder = builder.header("content-type", "application/json; charset=utf-8");
             }
-            builder = builder.header(k, v);
+            let resp = builder
+                .body(Body::from(final_bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            return with_cors(resp);
         }
-        if translated {
-            builder = builder.header("content-type", "application/json; charset=utf-8");
-        }
-        let resp = builder
-            .body(Body::from(final_bytes))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-        return with_cors(resp);
     }
 
     json_error(StatusCode::BAD_GATEWAY, "所有候选上游渠道均不可用")
@@ -652,7 +937,7 @@ fn handle_streaming_response(
 
         let mut oai_to_ant = if ctx.translated
             && ctx.client_proto == Protocol::Anthropic
-            && ctx.upstream_proto == Protocol::OpenAI
+            && matches!(ctx.upstream_proto, Protocol::OpenAI | Protocol::Gemini)
         {
             Some(OpenAiToAnthropicStream::new(ctx.requested_model.as_deref()))
         } else {
@@ -663,6 +948,14 @@ fn handle_streaming_response(
             && ctx.upstream_proto == Protocol::Anthropic
         {
             Some(AnthropicToOpenAiStream::new(ctx.requested_model.as_deref()))
+        } else {
+            None
+        };
+        let mut gem_to_oai = if ctx.translated
+            && ctx.upstream_proto == Protocol::Gemini
+            && matches!(ctx.client_proto, Protocol::OpenAI | Protocol::Anthropic)
+        {
+            Some(GeminiToOpenAiStream::new(ctx.requested_model.as_deref()))
         } else {
             None
         };
@@ -684,7 +977,18 @@ fn handle_streaming_response(
                 while let Some(nl) = line_pending.find('\n') {
                     let line = line_pending[..nl].to_string();
                     line_pending.drain(..=nl);
-                    let emitted = if let Some(st) = oai_to_ant.as_mut() {
+                    let emitted = if let Some(gst) = gem_to_oai.as_mut() {
+                        let oai_sse = gst.feed_sse_line(&line);
+                        if let Some(ast) = oai_to_ant.as_mut() {
+                            let mut ant_out = String::new();
+                            for sub in oai_sse.lines() {
+                                ant_out.push_str(&ast.feed_sse_line(sub));
+                            }
+                            ant_out
+                        } else {
+                            oai_sse
+                        }
+                    } else if let Some(st) = oai_to_ant.as_mut() {
                         st.feed_sse_line(&line)
                     } else if let Some(st) = ant_to_oai.as_mut() {
                         st.feed_sse_line(&line)
@@ -713,7 +1017,25 @@ fn handle_streaming_response(
         }
 
         // 流结束收尾（flush 转换器尾部事件）
-        if let Some(st) = oai_to_ant.as_mut() {
+        if let Some(gst) = gem_to_oai.as_mut() {
+            let oai_tail = gst.finish();
+            let final_tail = if let Some(ast) = oai_to_ant.as_mut() {
+                let mut ant_out = String::new();
+                for sub in oai_tail.lines() {
+                    ant_out.push_str(&ast.feed_sse_line(sub));
+                }
+                ant_out.push_str(&ast.finish());
+                ant_out
+            } else {
+                oai_tail
+            };
+            if !final_tail.is_empty() {
+                if ctx.capture_payload && captured_resp.len() < 65_536 {
+                    captured_resp.push_str(&final_tail);
+                }
+                let _ = tx.send(Ok(Bytes::from(final_tail))).await;
+            }
+        } else if let Some(st) = oai_to_ant.as_mut() {
             let tail = st.finish();
             if !tail.is_empty() {
                 if ctx.capture_payload && captured_resp.len() < 65_536 {
@@ -731,7 +1053,9 @@ fn handle_streaming_response(
             }
         }
 
-        let usage = if let Some(st) = oai_to_ant {
+        let usage = if let Some(gst) = gem_to_oai {
+            gst.usage
+        } else if let Some(st) = oai_to_ant {
             st.usage
         } else if let Some(st) = ant_to_oai {
             st.usage
@@ -805,7 +1129,7 @@ fn prepare_upstream_payload(
     body: &[u8],
     rewrite_model: Option<&str>,
     requested_model: Option<&str>,
-) -> Result<(String, Vec<u8>, Option<String>), String> {
+) -> Result<(String, Vec<u8>, Option<String>, Option<String>), String> {
     let actual_model = rewrite_model
         .map(|s| s.to_string())
         .or_else(|| requested_model.map(|s| s.to_string()));
@@ -813,11 +1137,34 @@ fn prepare_upstream_payload(
     match (client_proto, upstream_proto) {
         (Protocol::Anthropic, Protocol::OpenAI) => {
             let (out, _) = anthropic_req_to_openai(body, rewrite_model)?;
-            Ok(("/v1/chat/completions".to_string(), out, actual_model))
+            Ok(("/v1/chat/completions".to_string(), out, actual_model, None))
         }
         (Protocol::OpenAI, Protocol::Anthropic) => {
             let (out, _) = openai_req_to_anthropic(body, rewrite_model)?;
-            Ok(("/v1/messages".to_string(), out, actual_model))
+            Ok(("/v1/messages".to_string(), out, actual_model, None))
+        }
+        (Protocol::OpenAI, Protocol::Gemini) => {
+            let (out, model, stream) = openai_req_to_gemini(body, rewrite_model)?;
+            let action = if stream { "streamGenerateContent" } else { "generateContent" };
+            let extra_q = if stream { Some("alt=sse".to_string()) } else { None };
+            Ok((
+                format!("/v1beta/models/{model}:{action}"),
+                out,
+                Some(model),
+                extra_q,
+            ))
+        }
+        (Protocol::Anthropic, Protocol::Gemini) => {
+            let (oai_body, _) = anthropic_req_to_openai(body, rewrite_model)?;
+            let (out, model, stream) = openai_req_to_gemini(&oai_body, rewrite_model)?;
+            let action = if stream { "streamGenerateContent" } else { "generateContent" };
+            let extra_q = if stream { Some("alt=sse".to_string()) } else { None };
+            Ok((
+                format!("/v1beta/models/{model}:{action}"),
+                out,
+                Some(model),
+                extra_q,
+            ))
         }
         (_, Protocol::OpenAI) => {
             let is_chat = effective_path.ends_with("/chat/completions");
@@ -826,7 +1173,7 @@ fn prepare_upstream_payload(
             } else {
                 openai::prepare_openai_request(body, is_chat, rewrite_model)
             };
-            Ok((effective_path.to_string(), out, actual_model))
+            Ok((effective_path.to_string(), out, actual_model, None))
         }
         (_, Protocol::Anthropic) => {
             let out = if body.is_empty() {
@@ -834,25 +1181,36 @@ fn prepare_upstream_payload(
             } else {
                 anthropic::prepare_anthropic_request(body, rewrite_model)
             };
-            Ok((effective_path.to_string(), out, actual_model))
+            Ok((effective_path.to_string(), out, actual_model, None))
         }
         (_, Protocol::Gemini) => {
             let path = gemini::rewrite_gemini_path(effective_path, rewrite_model);
-            Ok((path, body.to_vec(), actual_model))
+            Ok((path, body.to_vec(), actual_model, None))
         }
     }
 }
 
-fn resolve_upstream_key(
+fn resolve_upstream_key_pool(
     target: &UpstreamTarget,
     auth_ctx: &AuthContext,
-) -> Result<Option<String>, String> {
+    cursor_map: &Mutex<HashMap<i64, usize>>,
+) -> Result<Vec<Option<String>>, String> {
     if let Some(ref enc) = target.api_key_enc {
         if !enc.is_empty() {
-            return crypto::decrypt_secret(enc).map(Some);
+            let mut keys = store::decrypt_key_pool(enc)?;
+            if !keys.is_empty() {
+                if keys.len() > 1 {
+                    let cid = target.channel_id.unwrap_or(0);
+                    let mut map = cursor_map.lock().unwrap_or_else(|e| e.into_inner());
+                    let idx = *map.get(&cid).unwrap_or(&0) % keys.len();
+                    map.insert(cid, idx.wrapping_add(1));
+                    keys.rotate_left(idx);
+                }
+                return Ok(keys.into_iter().map(Some).collect());
+            }
         }
     }
-    Ok(auth_ctx.client_raw_key().map(|s| s.to_string()))
+    Ok(vec![auth_ctx.client_raw_key().map(|s| s.to_string())])
 }
 
 fn attach_upstream_headers(

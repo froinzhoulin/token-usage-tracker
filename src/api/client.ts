@@ -213,6 +213,12 @@ export interface SettingsView {
   daily_budget_usd: number | null
   /** 界面主题: system | light | dark */
   theme: 'system' | 'light' | 'dark'
+  /** 关闭窗口时最小化到系统托盘（默认 true） */
+  close_to_tray?: boolean
+  /** 开机自动启动（用户自主开启，默认 false） */
+  autostart_enabled?: boolean
+  /** 开启预算/Failover 桌面通知预警（默认 true） */
+  notify_enabled?: boolean
 }
 
 export interface CsvPreview {
@@ -526,10 +532,70 @@ export const getSettings = (): Promise<SettingsView> =>
     monthly_budget_usd: null,
     daily_budget_usd: null,
     theme: 'system',
+    close_to_tray: true,
+    autostart_enabled: false,
+    notify_enabled: true,
   }))
 
 export const setSettings = (s: SettingsView): Promise<void> =>
   call('set_settings', { s }, () => undefined)
+
+export const sendTestNotification = (): Promise<void> =>
+  call('send_test_notification', {}, () => undefined)
+
+export interface UpdateCheckResult {
+  current_version: string
+  latest_version: string | null
+  has_update: boolean
+  release_url: string | null
+  notes: string | null
+  message: string
+}
+
+export const checkAppUpdate = (repo: string): Promise<UpdateCheckResult> =>
+  call('check_app_update', { repo }, () => ({
+    current_version: __APP_VERSION__,
+    latest_version: null,
+    has_update: false,
+    release_url: null,
+    notes: null,
+    message: '浏览器预览模式',
+  }))
+
+export const syncPricesFromUrl = (url: string): Promise<number> =>
+  call('sync_prices_from_url', { url }, () => 0)
+
+export interface AgentConfigStatus {
+  target: string
+  path: string
+  exists: boolean
+  has_backup: boolean
+}
+
+export interface AgentApplyInput {
+  target: 'claude_code' | 'codex' | 'opencode' | 'hermes'
+  base_url: string
+  api_key: string
+  model: string
+}
+
+export interface AgentApplyResult {
+  target: string
+  path: string
+  backup_path: string | null
+  message: string
+}
+
+export const agentConfigStatus = (): Promise<AgentConfigStatus[]> =>
+  call('agent_config_status', {}, () => [])
+
+export const agentApplyConfig = (input: AgentApplyInput): Promise<AgentApplyResult> =>
+  call('agent_apply_config', { input }, () => {
+    throw new Error('preview mode')
+  })
+
+export const agentRollbackConfig = (target: string): Promise<string> =>
+  call('agent_rollback_config', { target }, () => 'preview mode')
 
 export const previewCsv = (path: string, limit = 15): Promise<CsvPreview> =>
   call('preview_csv', { path, limit }, () => ({
@@ -707,6 +773,15 @@ export interface ChannelPingResult {
   status_code: number | null
   latency_ms: number
   message: string
+  models: string[]
+}
+
+export interface ChannelBalanceResult {
+  ok: boolean
+  supported: boolean
+  balance_text: string | null
+  currency: string | null
+  message: string
 }
 
 export interface ProxyRoute {
@@ -719,6 +794,7 @@ export interface ProxyRoute {
   rewrite_model: string | null
   priority: number
   enabled: boolean
+  lb_strategy?: 'failover' | 'weighted' | string
   created_at: string
   updated_at: string
 }
@@ -733,6 +809,7 @@ export interface ProxyRouteInput {
   rewrite_model?: string | null
   priority?: number
   enabled?: boolean
+  lb_strategy?: 'failover' | 'weighted' | string
 }
 
 export interface ProxyVirtualKey {
@@ -746,6 +823,8 @@ export interface ProxyVirtualKey {
   daily_budget_usd: number | null
   monthly_budget_usd: number | null
   budget_action: 'warn' | 'block' | string
+  allowed_models?: string[]
+  allowed_channel_ids?: number[]
   created_at: string
   last_used_at: string | null
 }
@@ -760,6 +839,22 @@ export interface ProxyVirtualKeyInput {
   daily_budget_usd?: number | null
   monthly_budget_usd?: number | null
   budget_action?: 'warn' | 'block' | string
+  allowed_models?: string[] | null
+  allowed_channel_ids?: number[] | null
+}
+
+export interface ChannelHealthStat {
+  channel_id: number | null
+  channel_name: string
+  total_requests: number
+  success_requests: number
+  success_rate: number
+  failover_count: number
+  avg_ttft_ms: number | null
+  avg_total_ms: number | null
+  total_tokens: number
+  total_cost_usd: number
+  cost_per_mtok_usd: number | null
 }
 
 export interface CreatedVirtualKey {
@@ -848,6 +943,9 @@ export const gatewayMetrics = (): Promise<GatewayMetricsInfo> =>
     total_cost_usd_24h: 0,
   }))
 
+export const gatewayChannelHealth = (hours = 24): Promise<ChannelHealthStat[]> =>
+  call('gateway_channel_health', { hours }, () => [])
+
 export const gatewayListChannels = (): Promise<ProxyChannel[]> =>
   call('gateway_list_channels', undefined, () => [])
 
@@ -864,6 +962,16 @@ export const gatewayPingChannel = (id: number): Promise<ChannelPingResult> =>
     ok: false,
     status_code: null,
     latency_ms: 0,
+    message: '浏览器预览模式',
+    models: [],
+  }))
+
+export const gatewayCheckBalance = (id: number): Promise<ChannelBalanceResult> =>
+  call('gateway_check_balance', { id }, () => ({
+    ok: false,
+    supported: false,
+    balance_text: null,
+    currency: null,
     message: '浏览器预览模式',
   }))
 

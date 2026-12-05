@@ -3,19 +3,27 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  Download,
   Inbox,
   Pencil,
   RotateCcw,
   Search,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react'
 
 import {
   deleteRecord,
   getSettings,
+  importCsv,
   listRecords,
+  pickImportFile,
+  pickSavePath,
+  previewCsv,
   updateRecord,
+  writeTextFile,
+  type CsvPreview,
   type RecordFilter,
   type SettingsView,
   type UsageRecord,
@@ -60,6 +68,15 @@ export default function Records() {
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null)
   const [draft, setDraft] = useState<EditDraft>({})
   const [costEdited, setCostEdited] = useState(false)
+  const [okMsg, setOkMsg] = useState<string | null>(null)
+
+  // CSV 导入弹窗状态
+  const [showCsvModal, setShowCsvModal] = useState(false)
+  const [csvPath, setCsvPath] = useState('')
+  const [csvPreview, setCsvPreview] = useState<CsvPreview | null>(null)
+  const [csvMap, setCsvMap] = useState<Record<string, string>>({})
+  const [csvImporting, setCsvImporting] = useState(false)
+  const [exportingBill, setExportingBill] = useState(false)
 
   const cc = useMemo(
     () => ({
@@ -171,21 +188,242 @@ export default function Records() {
       .filter(Boolean)
   }
 
+  async function openCsvImport() {
+    setError(null)
+    try {
+      const path = await pickImportFile()
+      if (!path) return
+      const prev = await previewCsv(path, 10)
+      setCsvPath(path)
+      setCsvPreview(prev)
+      // 自动猜测常见列名
+      const guess: Record<string, string> = {}
+      const matchCol = (candidates: string[]) =>
+        prev.headers.find((h) => candidates.includes(h.trim().toLowerCase()))
+      const mTime = matchCol(['recorded_at', 'time', 'timestamp', 'date', '时间'])
+      const mModel = matchCol(['model_name', 'model', '模型'])
+      const mProv = matchCol(['provider_code', 'provider', '厂商'])
+      const mPrompt = matchCol(['prompt_tokens', 'input_tokens', 'prompt', '输入'])
+      const mComp = matchCol(['completion_tokens', 'output_tokens', 'completion', '输出'])
+      const mCached = matchCol(['cached_tokens', 'cache_read_tokens', 'cached', '缓存'])
+      const mCost = matchCol(['cost_usd', 'cost', '费用'])
+      const mProj = matchCol(['project', '项目'])
+      if (mTime) guess.recorded_at = mTime
+      if (mModel) guess.model_name = mModel
+      if (mProv) guess.provider_code = mProv
+      if (mPrompt) guess.prompt_tokens = mPrompt
+      if (mComp) guess.completion_tokens = mComp
+      if (mCached) guess.cached_tokens = mCached
+      if (mCost) guess.cost_usd = mCost
+      if (mProj) guess.project = mProj
+      setCsvMap(guess)
+      setShowCsvModal(true)
+    } catch (e) {
+      setError(String(e))
+    }
+  }
+
+  async function runCsvImport() {
+    if (!csvPath) return
+    setCsvImporting(true)
+    setError(null)
+    try {
+      const cleanMap: Record<string, string> = {}
+      for (const [k, v] of Object.entries(csvMap)) {
+        if (v) cleanMap[k] = v
+      }
+      const fileName = csvPath.split(/[\\/]/).pop() || 'import.csv'
+      const res = await importCsv(csvPath, { map: cleanMap, batch_source: 'csv_import' }, fileName)
+      setShowCsvModal(false)
+      setOkMsg(`CSV 导入完成：新增 ${res.ok_rows} 条，跳过重复 ${res.skipped_rows} 条，错误 ${res.failed_rows} 条`)
+      load(filter, 0)
+    } catch (e) {
+      setError(String(e))
+    } finally {
+      setCsvImporting(false)
+    }
+  }
+
+  async function exportProjectStatement() {
+    setExportingBill(true)
+    setError(null)
+    try {
+      // 拉取当前筛选条件下的前 5000 条记录做项目 × 来源 × 模型账单汇总
+      const res = await listRecords(filter, 0, 5000)
+      const groups = new Map<
+        string,
+        {
+          project: string
+          source: string
+          model: string
+          calls: number
+          prompt: number
+          completion: number
+          cached: number
+          costUsd: number
+        }
+      >()
+      for (const r of res.rows) {
+        const project = r.project?.trim() || '(未标注项目)'
+        const source = sourceLabel(r.source)
+        const model = r.model_name?.trim() || '(未知模型)'
+        const key = `${project}\t${source}\t${model}`
+        const g = groups.get(key) ?? {
+          project,
+          source,
+          model,
+          calls: 0,
+          prompt: 0,
+          completion: 0,
+          cached: 0,
+          costUsd: 0,
+        }
+        g.calls += 1
+        g.prompt += r.prompt_tokens ?? 0
+        g.completion += r.completion_tokens ?? 0
+        g.cached += r.cached_tokens ?? 0
+        g.costUsd += r.cost_usd ?? 0
+        groups.set(key, g)
+      }
+      const rate = settings.usd_cny_rate || 7.1
+      const lines = [
+        '项目,来源,模型,调用次数,输入Token,输出Token,缓存Token,总Token,费用(USD),费用(CNY)',
+      ]
+      let sumCalls = 0
+      let sumPrompt = 0
+      let sumComp = 0
+      let sumCached = 0
+      let sumUsd = 0
+      const esc = (s: string) => `"${s.replace(/"/g, '""')}"`
+      for (const g of Array.from(groups.values()).sort((a, b) => b.costUsd - a.costUsd)) {
+        const tot = g.prompt + g.completion
+        sumCalls += g.calls
+        sumPrompt += g.prompt
+        sumComp += g.completion
+        sumCached += g.cached
+        sumUsd += g.costUsd
+        lines.push(
+          [
+            esc(g.project),
+            esc(g.source),
+            esc(g.model),
+            g.calls,
+            g.prompt,
+            g.completion,
+            g.cached,
+            tot,
+            g.costUsd.toFixed(6),
+            (g.costUsd * rate).toFixed(4),
+          ].join(','),
+        )
+      }
+      lines.push(
+        [
+          esc('合计'),
+          '""',
+          '""',
+          sumCalls,
+          sumPrompt,
+          sumComp,
+          sumCached,
+          sumPrompt + sumComp,
+          sumUsd.toFixed(6),
+          (sumUsd * rate).toFixed(4),
+        ].join(','),
+      )
+      const csvContent = '\uFEFF' + lines.join('\r\n')
+      const savePath = await pickSavePath('project-statement.csv', ['csv'])
+      if (!savePath) return
+      await writeTextFile(savePath, csvContent)
+      setOkMsg(`项目对账单已导出（共 ${groups.size} 个分组，${sumCalls} 条记录）`)
+    } catch (e) {
+      setError(String(e))
+    } finally {
+      setExportingBill(false)
+    }
+  }
+
   return (
     <div className="page">
       <div className="page-header">
         <div className="workbench-title-group">
           <h2>用量明细</h2>
           <span className="muted" style={{ fontSize: 12.5 }}>
-            支持多条件组合筛选、行内校准编辑与安全删除
+            支持多条件组合筛选、行内校准编辑、CSV 批量导入与项目对账单导出
           </span>
         </div>
-        <span className="badge mono">
-          共 {total.toLocaleString('en-US')} 条 · 第 {page + 1} / {totalPages} 页
-        </span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <button className="btn small" onClick={openCsvImport}>
+            <Upload size={13} />
+            导入 CSV
+          </button>
+          <button className="btn small" disabled={exportingBill} onClick={exportProjectStatement}>
+            <Download size={13} />
+            {exportingBill ? '导出中...' : '导出项目对账单'}
+          </button>
+          <span className="badge mono">
+            共 {total.toLocaleString('en-US')} 条 · 第 {page + 1} / {totalPages} 页
+          </span>
+        </div>
       </div>
 
+      {okMsg && (
+        <div className="ok-box" style={{ marginBottom: 10 }}>
+          {okMsg}
+        </div>
+      )}
       {error && <div className="error-box">{error}</div>}
+
+      {showCsvModal && csvPreview && (
+        <div className="panel" style={{ marginBottom: 14 }}>
+          <div className="panel-head">
+            <div>
+              <h3>CSV 导入列映射</h3>
+              <div className="muted mono" style={{ fontSize: 11 }}>{csvPath}</div>
+            </div>
+            <button className="btn ghost small" onClick={() => setShowCsvModal(false)}>
+              <X size={14} />
+            </button>
+          </div>
+          <div className="form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))' }}>
+            {(
+              [
+                ['recorded_at', '时间 (recorded_at)'],
+                ['model_name', '模型名 (model_name)'],
+                ['provider_code', '厂商 (provider_code)'],
+                ['prompt_tokens', '输入 Token'],
+                ['completion_tokens', '输出 Token'],
+                ['cached_tokens', '缓存 Token'],
+                ['cost_usd', '费用 USD'],
+                ['project', '项目名'],
+              ] as const
+            ).map(([field, label]) => (
+              <div key={field} className="form-field">
+                <label>{label}</label>
+                <select
+                  value={csvMap[field] ?? ''}
+                  onChange={(e) => setCsvMap({ ...csvMap, [field]: e.target.value })}
+                >
+                  <option value="">-- 不映射 --</option>
+                  {csvPreview.headers.map((h) => (
+                    <option key={h} value={h}>
+                      {h}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ))}
+          </div>
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 12 }}>
+            <button className="btn ghost small" onClick={() => setShowCsvModal(false)}>
+              取消
+            </button>
+            <button className="btn primary small" disabled={csvImporting} onClick={runCsvImport}>
+              {csvImporting ? '导入中...' : `确认导入（预览 ${csvPreview.total_preview_rows} 行）`}
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="filter-bar">
         <input

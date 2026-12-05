@@ -23,10 +23,23 @@ pub struct SettingsView {
     /// 界面主题: system | light | dark
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// 关闭窗口时最小化到系统托盘（默认 true，保持后台网关与采集不断连）
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
+    /// 开机自动启动（用户自主开启，默认 false）
+    #[serde(default)]
+    pub autostart_enabled: bool,
+    /// 桌面通知预警（预算告警/熔断与渠道 Failover 提醒，默认 true）
+    #[serde(default = "default_true")]
+    pub notify_enabled: bool,
 }
 
 fn default_theme() -> String {
     "system".to_string()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[tauri::command]
@@ -49,6 +62,16 @@ pub fn get_settings(db: State<'_, Db>) -> Result<SettingsView, String> {
         .flatten()
         .filter(|s| matches!(s.as_str(), "system" | "light" | "dark"))
         .unwrap_or_else(default_theme);
+    let read_bool = |key: &str, default_val: bool| -> bool {
+        read_setting(&conn, key)
+            .ok()
+            .flatten()
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(default_val)
+    };
+    let close_to_tray = read_bool("close_to_tray", true);
+    let notify_enabled = read_bool("notify_enabled", true);
+    let autostart_enabled = crate::autostart::is_enabled();
     read_setting(&conn, "display_currency")
         .map(|c| SettingsView {
             display_currency: c.unwrap_or_else(|| "CNY".into()),
@@ -65,6 +88,9 @@ pub fn get_settings(db: State<'_, Db>) -> Result<SettingsView, String> {
             monthly_budget_usd: parse_opt_f64("monthly_budget_usd"),
             daily_budget_usd: parse_opt_f64("daily_budget_usd"),
             theme,
+            close_to_tray,
+            autostart_enabled,
+            notify_enabled,
         })
         .map_err(|e| e.to_string())
 }
@@ -100,7 +126,110 @@ pub fn set_settings(db: State<'_, Db>, s: SettingsView) -> Result<(), String> {
         _ => "system",
     };
     write_setting(&conn, "theme", theme).map_err(|e| e.to_string())?;
+    write_setting(&conn, "close_to_tray", if s.close_to_tray { "1" } else { "0" })
+        .map_err(|e| e.to_string())?;
+    write_setting(&conn, "notify_enabled", if s.notify_enabled { "1" } else { "0" })
+        .map_err(|e| e.to_string())?;
+    write_setting(&conn, "autostart_enabled", if s.autostart_enabled { "1" } else { "0" })
+        .map_err(|e| e.to_string())?;
+    drop(conn);
+    crate::autostart::set_enabled(s.autostart_enabled)?;
     Ok(())
+}
+
+#[tauri::command]
+pub fn send_test_notification() -> Result<(), String> {
+    crate::notifier::send_test_notification()
+}
+
+#[derive(Debug, Serialize)]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub has_update: bool,
+    pub release_url: Option<String>,
+    pub notes: Option<String>,
+    pub message: String,
+}
+
+fn parse_semver(v: &str) -> (u64, u64, u64) {
+    let clean = v.trim().trim_start_matches('v').split('-').next().unwrap_or("0.0.0");
+    let mut parts = clean.split('.').map(|s| s.parse::<u64>().unwrap_or(0));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+/// 检查 GitHub Releases 最新版本（手动点击触发，默认不后台联网）。
+#[tauri::command]
+pub async fn check_app_update(repo: String) -> Result<UpdateCheckResult, String> {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let trimmed = repo.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("请填写 GitHub 仓库（如 owner/repo）或 Releases API URL".into());
+    }
+    let api_url = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("https://api.github.com/repos/{trimmed}/releases/latest")
+    };
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(12))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .get(&api_url)
+        .header("User-Agent", format!("token-usage-tracker/{current}"))
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("检查更新网络失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("更新源返回 HTTP {}", resp.status().as_u16()));
+    }
+    let v: serde_json::Value = resp.json().await.map_err(|e| format!("解析响应失败: {e}"))?;
+    let tag = v
+        .get("tag_name")
+        .or_else(|| v.get("version"))
+        .and_then(|s| s.as_str())
+        .map(|s| s.trim_start_matches('v').to_string());
+    let release_url = v
+        .get("html_url")
+        .or_else(|| v.get("url"))
+        .and_then(|s| s.as_str())
+        .map(|s| s.to_string());
+    let notes = v
+        .get("body")
+        .and_then(|s| s.as_str())
+        .map(|s| s.chars().take(600).collect());
+
+    let Some(latest) = tag else {
+        return Ok(UpdateCheckResult {
+            current_version: current,
+            latest_version: None,
+            has_update: false,
+            release_url,
+            notes,
+            message: "未能在响应中识别版本号".into(),
+        });
+    };
+
+    let has_update = parse_semver(&latest) > parse_semver(&current);
+    let message = if has_update {
+        format!("发现新版本 v{latest}（当前 v{current}）")
+    } else {
+        format!("当前已是最新版本 (v{current})")
+    };
+    Ok(UpdateCheckResult {
+        current_version: current,
+        latest_version: Some(latest),
+        has_update,
+        release_url,
+        notes,
+        message,
+    })
 }
 
 /// 备份: 将当前数据库复制到 dest_path(由前端 dialog.save 给定)。

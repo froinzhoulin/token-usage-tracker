@@ -3,7 +3,7 @@
 > 本地运行的 LLM Token 用量统计与分析桌面工具。
 > 自动检测 DeepSeek Harness / Claude Code / Codex / WorkBuddy / Hermes Agent / MiMo Code / ZCode / 豆包（Agent 编程模式 & 火山方舟）/ Antigravity / Qoder / Cursor / Trae 用量 · 本地透明代理采集 · 数据 100% 存本机，不上传任何东西。
 
-![Version](https://img.shields.io/badge/Version-v2.0.1-6366f1)
+![Version](https://img.shields.io/badge/Version-v2.3.0-6366f1)
 ![Tauri 2](https://img.shields.io/badge/Tauri-2.x-24C8D8?logo=tauri&logoColor=white)
 ![React 18](https://img.shields.io/badge/React-18-61DAFB?logo=react&logoColor=black)
 ![Rust](https://img.shields.io/badge/Rust-stable-DEA584?logo=rust&logoColor=white)
@@ -222,7 +222,7 @@ curl -X POST http://127.0.0.1:8765/api/v1/usage \
 
 系统要求：Windows 10/11（含 WebView2 运行时）。
 
-1. 下载安装包 `Token Usage Tracker_2.0.1_x64-setup.exe`（或直接运行绿色版 `token-usage-tracker.exe`）
+1. 下载安装包 `Token Usage Tracker_2.3.0_x64-setup.exe`（或直接运行绿色版 `token-usage-tracker.exe`）
 2. 打开应用即可——本机存在 `~/.dsh`、`~/.claude/projects`、`~/.codex/sessions`、`~/.workbuddy/projects`、Hermes home、`mimocode.db` 或 ZCode `db.sqlite` 时自动检测即刻生效，到「看板」页等待数据点亮
 
 ### 从源码构建
@@ -305,9 +305,39 @@ token-usage-tracker/
 - Hermes 只提供累计计数，没有逐次调用明细，所以一条记录代表"两次扫描之间的增量"，`上报次数`不等于真实 API 调用次数（Hermes 的 `api_call_count` 未入库）
 - 免安装（portable）版 Hermes 只能从**运行中的进程**反推数据目录，因此 Hermes 未运行时该通道暂时无数据（历史数据不会丢，Hermes 下次启动后按原时间补录）；要避免这种情况，可在设置页固化路径。已在本机实测 `Hermes Agent CN Desktop Portable`（schema v22，`data\hermes-home\state.db`）自动识别并正确入账
 - 应用未运行期间的多次调用，只能补记每会话最后一次（快照仅含最近一次调用的用量）
-- CSV 导入界面暂未开放（后端解析已实现并测试覆盖，计划在后续版本回归）
 
 ## 更新日志
+
+### v2.3.0
+
+- 🚀 **反向代理网关进阶（生产级本地路由器）**：
+  - **虚拟 Key 细粒度权限**：数据库迁移至 v7，支持同时配置「允许调用的模型白名单（含 `*` 通配符）」与「允许访问的上游渠道白名单」，越权调用返回 HTTP 403 并写入日志，`GET /v1/models` 同步按白名单过滤
+  - **单渠道多 Key 轮询（Key Pool）+ 加权负载均衡**：渠道支持每行一把 API Key 本地 AES-256-GCM 加密托管，自动轮询并在遇到 429/401/403 时自动换下一把 Key 重试；新增渠道权重 (`weight`) 与路由调度策略（`failover` 主备 / `weighted` 按权重分流）
+  - **补齐 Gemini 协议互转**：新增 OpenAI / Anthropic ↔ Gemini 非流式与 SSE 流式实时双向转换（含 `systemInstruction`、`tool_calls`/`functionCall` 与 `usageMetadata`），让 Claude Code / Codex / OpenCode / Cursor 无感调用 Google Gemini 官方 API
+- 🤖 **Agent 一键托管与内置只读 MCP Server**：
+  - **一键备份、写入与回滚 Agent 配置**：在「Agent 一键接入向导」中支持对 Claude Code (`~/.claude/settings.json`)、Codex CLI (`~/.codex/config.toml`)、OpenCode (`~/.config/opencode/opencode.json`)、Hermes Agent (`~/.hermes/config.yaml`) 自动生成 `.tut-backup` 备份并写入网关配置，支持一键回滚恢复
+  - **内置只读 MCP Server（`POST /mcp`）**：遵循 MCP JSON-RPC 2.0，暴露 `get_usage_overview`、`get_top_projects_and_models`、`get_gateway_channel_health`、`get_recent_usage` 4 个只读工具，让外部 Agent 直接查询本机 Token 消耗与渠道健康状态
+- 📊 **分析治理、导入导出与工程优化**：
+  - **渠道性能体检面板**：在「网关总览」横向对比各渠道近 24h 请求数、成功率、平均 TTFT、总耗时、Failover 次数与百万 Token 均价
+  - **价格库一键同步 & 版本更新检查**：设置页新增远程 JSON 价格表手动拉取更新与 GitHub Releases 新版本检测（离线优先，仅点击时联网）
+  - **CSV 导入界面回归 & 项目账单对账导出**：明细页回归 CSV 列映射导入弹窗，新增按「项目 × 来源 × 模型」汇总带总计行的 Excel 友好对账单导出
+  - **前端路由级按需懒加载与分包**：拆分为页面级动态导入 + `echarts` / `react` / `lucide-react` 独立分包，主入口 JS 从 1.5MB 降至 34 kB
+
+### v2.2.0
+
+- 🖥 **系统托盘常驻 + 用户可控开机自启**：
+  - 新增系统托盘图标与菜单（显示主窗口 / 重载反向代理网关 / 彻底退出），默认开启「关闭窗口最小化到托盘」保护后台代理与采集不断连
+  - 设置页新增「开机自动启动（静默驻留托盘）」开关（默认关闭，用户按需开启，写入当前用户启动项 `HKCU\...\Run`）
+- 🔔 **系统原生桌面通知预警**：当预算超限/熔断或主渠道触发 Failover 故障切换时弹出 Windows 原生通知（同类事件 5 分钟冷却防刷屏），设置页支持开关与测试通知
+- 💰 **上游官方账户余额查询**：支持在「上游渠道」卡片一键查询 DeepSeek / OpenRouter / 硅基流动 (SiliconFlow) / Moonshot Kimi 官方实时余额
+- 🛡 **虚拟 Key 模型白名单**（数据库迁移 v6）：支持精确模型名与 `*` 通配符权限控制
+
+### v2.1.0
+
+- 🔌 **安全官方 API 统一分发体验升级**：
+  - 新增聚合 `GET /v1/models` 端点，汇总已启用渠道模型与路由模型供外部 Agent 自动发现；渠道「测速 / 拉模型」自动解析并持久化上游 `/models` 列表
+  - 扩充 14 个官方/聚合/本地 API 预设（新增 OpenRouter、阿里云百炼 Qwen、硅基流动 SiliconFlow、腾讯云混元、Groq、Ollama 本地）
+  - 新增交互式「Agent 一键接入向导」（覆盖 Claude Code / Codex CLI / OpenCode & MiMo / Cursor & Cline / Hermes Agent / Python SDK），并补齐路由场景模板与虚拟 Key 编辑能力
 
 ### v2.0.1
 
@@ -414,8 +444,8 @@ token-usage-tracker/
 ## 路线图
 
 - [x] 预算设置与阈值告警（仪表盘实时水位条与月底预计花费预警）
-- [ ] 系统原生通知预警（超预算桌面推送）
-- [ ] CSV 导入界面回归 + Excel 导出
+- [x] 系统原生通知预警（超预算 / Failover 桌面推送与系统托盘常驻）
+- [x] CSV 导入界面回归 + 项目对账单导出
 - [ ] 界面国际化（i18n）
 - [ ] macOS / Linux 打包
 

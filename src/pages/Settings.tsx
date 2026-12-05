@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import {
   AlertTriangle,
+  Bell,
   CheckCircle2,
   Coins,
   DatabaseBackup,
@@ -11,6 +12,7 @@ import {
   Monitor,
   Moon,
   Palette,
+  Power,
   RefreshCw,
   RotateCcw,
   Save,
@@ -20,6 +22,7 @@ import {
 
 import {
   backupDb,
+  checkAppUpdate,
   exportData,
   getSettings,
   hermesStatus,
@@ -29,12 +32,15 @@ import {
   pickSavePath,
   recomputeMissingCosts,
   restoreDb,
+  sendTestNotification,
   setSettings,
+  syncPricesFromUrl,
   upsertCustomPrice,
   writeTextFile,
   type HermesWatcherInfo,
   type ModelPrice,
   type SettingsView,
+  type UpdateCheckResult,
 } from '../api/client'
 import { fmtCostNumber } from '../utils/format'
 import { applyTheme, useAccent, type AccentTheme, type ThemeMode } from '../utils/theme'
@@ -54,6 +60,9 @@ export default function SettingsPage() {
     monthly_budget_usd: null,
     daily_budget_usd: null,
     theme: 'system',
+    close_to_tray: true,
+    autostart_enabled: false,
+    notify_enabled: true,
   })
   const [accent, setAccent] = useAccent()
   const [monthlyInput, setMonthlyInput] = useState('')
@@ -64,6 +73,11 @@ export default function SettingsPage() {
   const [okMsg, setOkMsg] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [confirmRestore, setConfirmRestore] = useState(false)
+  const [priceSyncUrl, setPriceSyncUrl] = useState('')
+  const [syncingPrices, setSyncingPrices] = useState(false)
+  const [updateRepo, setUpdateRepo] = useState('')
+  const [checkingUpdate, setCheckingUpdate] = useState(false)
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null)
 
   // 自定义单价表单
   const [newPrice, setNewPrice] = useState({
@@ -232,8 +246,113 @@ export default function SettingsPage() {
         <div className="workbench-title-group">
           <h2>系统设置</h2>
           <span className="muted" style={{ fontSize: 12.5 }}>
-            外观微光主题、预算水位、透明代理上游与本地模型单价库管理
+            外观微光主题、系统托盘常驻、开机自启、桌面通知预警、预算水位与本地模型单价库管理
           </span>
+        </div>
+      </div>
+
+      {/* ── 后台常驻、开机自启与桌面通知 ── */}
+      <div className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <div className="panel-head" style={{ marginBottom: 0 }}>
+          <h3 style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+            <Power size={15} style={{ color: 'var(--accent-fg)' }} />
+            后台常驻、开机自启与桌面通知
+          </h3>
+          <button
+            type="button"
+            className="btn ghost small"
+            onClick={async () => {
+              try {
+                await sendTestNotification()
+                flash('已派发测试通知，请查看右下角系统提示')
+              } catch (e) {
+                flash(String(e), true)
+              }
+            }}
+          >
+            <Bell size={13} />
+            发送测试通知
+          </button>
+        </div>
+
+        <div className="settings-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))' }}>
+          <label
+            style={{
+              display: 'flex',
+              alignItems: 'flex-start',
+              gap: 10,
+              cursor: 'pointer',
+              padding: '10px 12px',
+              borderRadius: 10,
+              border: '1px solid var(--border-subtle)',
+              background: 'var(--bg-surface-2, rgba(255,255,255,0.02))',
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={settings.close_to_tray ?? true}
+              onChange={(e) => saveSettings({ close_to_tray: e.target.checked })}
+              style={{ marginTop: 3 }}
+            />
+            <div>
+              <div style={{ fontWeight: 500, fontSize: 13 }}>关闭主窗口时最小化到系统托盘</div>
+              <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+                推荐开启：保持本地反向代理网关与自动采集通道不断连，可从托盘右键彻底退出
+              </div>
+            </div>
+          </label>
+
+          <label
+            style={{
+              display: 'flex',
+              alignItems: 'flex-start',
+              gap: 10,
+              cursor: 'pointer',
+              padding: '10px 12px',
+              borderRadius: 10,
+              border: '1px solid var(--border-subtle)',
+              background: 'var(--bg-surface-2, rgba(255,255,255,0.02))',
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={settings.autostart_enabled ?? false}
+              onChange={(e) => saveSettings({ autostart_enabled: e.target.checked })}
+              style={{ marginTop: 3 }}
+            />
+            <div>
+              <div style={{ fontWeight: 500, fontSize: 13 }}>开机自动启动（静默驻留托盘）</div>
+              <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+                默认关闭，按需开启；开机后静默启动代理网关，不打扰桌面（写入当前用户启动项）
+              </div>
+            </div>
+          </label>
+
+          <label
+            style={{
+              display: 'flex',
+              alignItems: 'flex-start',
+              gap: 10,
+              cursor: 'pointer',
+              padding: '10px 12px',
+              borderRadius: 10,
+              border: '1px solid var(--border-subtle)',
+              background: 'var(--bg-surface-2, rgba(255,255,255,0.02))',
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={settings.notify_enabled ?? true}
+              onChange={(e) => saveSettings({ notify_enabled: e.target.checked })}
+              style={{ marginTop: 3 }}
+            />
+            <div>
+              <div style={{ fontWeight: 500, fontSize: 13 }}>预算超限与 Failover 桌面通知</div>
+              <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+                当触发预算告警/熔断或主渠道故障自动切换时推送原生通知（同类事件 5 分钟内防刷屏）
+              </div>
+            </div>
+          </label>
         </div>
       </div>
 
@@ -437,6 +556,110 @@ export default function SettingsPage() {
                 {hmInfo.state_db || '未定位到 state.db'}
                 {hmInfo.error ? ` · ${hmInfo.error}` : ''}
               </span>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* ── 价格库同步与版本更新检查 ── */}
+      <div className="panel-grid">
+        <div className="panel">
+          <div className="panel-head">
+            <h3 style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+              <Coins size={15} style={{ color: 'var(--accent-fg)' }} />
+              价格库一键同步更新
+            </h3>
+            <button
+              className="btn primary small"
+              disabled={syncingPrices}
+              onClick={async () => {
+                if (!priceSyncUrl.trim()) {
+                  flash('请先填写价格源 JSON URL', true)
+                  return
+                }
+                setSyncingPrices(true)
+                try {
+                  const n = await syncPricesFromUrl(priceSyncUrl.trim())
+                  const next = await listPrices()
+                  setPrices(next)
+                  flash(`价格库同步完成，共更新 ${n} 条模型单价`)
+                } catch (e) {
+                  flash(String(e), true)
+                } finally {
+                  setSyncingPrices(false)
+                }
+              }}
+            >
+              <RefreshCw size={13} />
+              {syncingPrices ? '同步中...' : '立即同步'}
+            </button>
+          </div>
+          <div className="row">
+            <input
+              className="wide-input"
+              value={priceSyncUrl}
+              onChange={(e) => setPriceSyncUrl(e.target.value)}
+              placeholder="输入远程价格表 JSON URL（离线优先，仅点击时联网拉取）"
+            />
+          </div>
+          <p className="muted" style={{ marginTop: 8, marginBottom: 0, fontSize: 12 }}>
+            支持 JSON 数组或 <code>{"{ \"prices\": [...] }"}</code>（字段：<code>provider_code</code>、<code>model_name</code>、<code>input_per_mtok</code>、<code>output_per_mtok</code>、<code>cached_input_per_mtok</code>）。
+          </p>
+        </div>
+
+        <div className="panel">
+          <div className="panel-head">
+            <h3 style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+              <Download size={15} style={{ color: 'var(--accent-fg)' }} />
+              应用版本更新检查（当前 v{__APP_VERSION__}）
+            </h3>
+            <button
+              className="btn small"
+              disabled={checkingUpdate}
+              onClick={async () => {
+                if (!updateRepo.trim()) {
+                  flash('请输入 GitHub 仓库（如 owner/repo）或 Releases API URL', true)
+                  return
+                }
+                setCheckingUpdate(true)
+                try {
+                  const res = await checkAppUpdate(updateRepo.trim())
+                  setUpdateInfo(res)
+                  flash(res.message)
+                } catch (e) {
+                  flash(String(e), true)
+                } finally {
+                  setCheckingUpdate(false)
+                }
+              }}
+            >
+              <RefreshCw size={13} />
+              {checkingUpdate ? '检查中...' : '检查新版本'}
+            </button>
+          </div>
+          <div className="row">
+            <input
+              className="wide-input"
+              value={updateRepo}
+              onChange={(e) => setUpdateRepo(e.target.value)}
+              placeholder="GitHub 仓库（如 yourname/token-usage-tracker）"
+            />
+          </div>
+          {updateInfo && (
+            <div style={{ marginTop: 8, fontSize: 12 }}>
+              <span className={updateInfo.has_update ? 'warn-text' : 'ok-text'}>
+                {updateInfo.message}
+              </span>
+              {updateInfo.release_url && (
+                <a
+                  href={updateInfo.release_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  style={{ marginLeft: 8, color: 'var(--accent-fg)' }}
+                >
+                  查看发布页 ↗
+                </a>
+              )}
             </div>
           )}
         </div>

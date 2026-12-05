@@ -36,7 +36,7 @@ pub fn open(path: &std::path::Path) -> rusqlite::Result<Connection> {
 }
 
 /// 当前 schema 版本。每次结构变更 +1，并在 migrate 中追加增量脚本。
-const SCHEMA_VERSION: u32 = 5;
+const SCHEMA_VERSION: u32 = 7;
 
 /// 执行增量迁移并 seed 内置价格库。返回迁移后的版本号。
 pub fn migrate(conn: &Connection) -> rusqlite::Result<u32> {
@@ -279,6 +279,47 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<u32> {
         )?;
     }
 
+    if current < 6 {
+        // v2.2: 虚拟 Key 模型白名单列（NULL 或空数组 = 不限，支持通配符）
+        let has_col: bool = conn
+            .prepare("PRAGMA table_info(proxy_virtual_key)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .any(|name| name == "allowed_models_json");
+        if !has_col {
+            conn.execute(
+                "ALTER TABLE proxy_virtual_key ADD COLUMN allowed_models_json TEXT",
+                [],
+            )?;
+        }
+    }
+
+    if current < 7 {
+        // v2.3: 虚拟 Key 允许渠道白名单 + 路由负载均衡策略 (failover | weighted)
+        let has_ch_col: bool = conn
+            .prepare("PRAGMA table_info(proxy_virtual_key)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .any(|name| name == "allowed_channel_ids_json");
+        if !has_ch_col {
+            conn.execute(
+                "ALTER TABLE proxy_virtual_key ADD COLUMN allowed_channel_ids_json TEXT",
+                [],
+            )?;
+        }
+        let has_lb_col: bool = conn
+            .prepare("PRAGMA table_info(proxy_route)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .any(|name| name == "lb_strategy");
+        if !has_lb_col {
+            conn.execute(
+                "ALTER TABLE proxy_route ADD COLUMN lb_strategy TEXT NOT NULL DEFAULT 'failover'",
+                [],
+            )?;
+        }
+    }
+
     // seed 内置厂商/模型/价格(幂等: 仅当 provider 表为空)
     price::seed_builtin(conn)?;
 
@@ -291,7 +332,7 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<u32> {
 
 /// 首次启动写入默认设置(幂等)。
 fn seed_settings(conn: &Connection) -> rusqlite::Result<()> {
-    let defaults: [(&str, &str); 12] = [
+    let defaults: [(&str, &str); 15] = [
         ("display_currency", "CNY"),
         ("usd_cny_rate", "7.1"),
         ("collector_port", "8765"),
@@ -306,6 +347,10 @@ fn seed_settings(conn: &Connection) -> rusqlite::Result<()> {
         ("gateway_log_max_rows", "5000"),
         ("gateway_global_rpm", "0"),
         ("gateway_budget_action", "warn"),
+        // v2.2 系统托盘、开机自启与桌面通知默认设置
+        ("close_to_tray", "1"),
+        ("autostart_enabled", "0"),
+        ("notify_enabled", "1"),
     ];
     for (k, v) in defaults {
         conn.execute(

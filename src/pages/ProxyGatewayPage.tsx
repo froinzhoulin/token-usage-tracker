@@ -9,21 +9,32 @@ import {
   KeyRound,
   Layers,
   Network,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Route,
   Server,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Square,
+  Terminal,
   Trash2,
+  Upload,
+  Wallet,
   Wifi,
   X,
   Zap,
 } from 'lucide-react'
 
 import {
+  agentApplyConfig,
+  agentConfigStatus,
+  agentRollbackConfig,
+  gatewayChannelHealth,
+  gatewayCheckBalance,
   gatewayClearLogs,
   gatewayCreateVirtualKey,
   gatewayDeleteChannel,
@@ -43,6 +54,9 @@ import {
   gatewayUpdateVirtualKey,
   gatewayUpsertChannel,
   gatewayUpsertRoute,
+  type AgentConfigStatus,
+  type ChannelBalanceResult,
+  type ChannelHealthStat,
   type ChannelPingResult,
   type CreatedVirtualKey,
   type GatewayConfigView,
@@ -56,6 +70,14 @@ import {
 import { fmtTokens } from '../utils/format'
 
 type SubTab = 'overview' | 'channels' | 'routes' | 'keys' | 'traffic'
+type AgentTarget =
+  | 'claude_code'
+  | 'codex'
+  | 'opencode'
+  | 'cursor_cline'
+  | 'hermes'
+  | 'python'
+  | 'mcp'
 
 interface ChannelPreset {
   label: string
@@ -64,6 +86,7 @@ interface ChannelPreset {
   protocol: 'openai' | 'anthropic' | 'gemini'
   base_url: string
   provider_code: string
+  default_models?: string[]
 }
 
 const CHANNEL_PRESETS: ChannelPreset[] = [
@@ -74,6 +97,7 @@ const CHANNEL_PRESETS: ChannelPreset[] = [
     protocol: 'openai',
     base_url: 'https://api.deepseek.com',
     provider_code: 'deepseek',
+    default_models: ['deepseek-chat', 'deepseek-reasoner'],
   },
   {
     label: 'Anthropic',
@@ -82,6 +106,7 @@ const CHANNEL_PRESETS: ChannelPreset[] = [
     protocol: 'anthropic',
     base_url: 'https://api.anthropic.com',
     provider_code: 'anthropic',
+    default_models: ['claude-sonnet-4-5', 'claude-opus-4-1', 'claude-haiku-4-5'],
   },
   {
     label: 'OpenAI',
@@ -90,6 +115,7 @@ const CHANNEL_PRESETS: ChannelPreset[] = [
     protocol: 'openai',
     base_url: 'https://api.openai.com',
     provider_code: 'openai',
+    default_models: ['gpt-5', 'gpt-4.1', 'o4-mini'],
   },
   {
     label: 'Gemini',
@@ -98,6 +124,7 @@ const CHANNEL_PRESETS: ChannelPreset[] = [
     protocol: 'gemini',
     base_url: 'https://generativelanguage.googleapis.com',
     provider_code: 'google',
+    default_models: ['gemini-2.5-pro', 'gemini-2.5-flash'],
   },
   {
     label: '豆包 · 火山方舟',
@@ -106,6 +133,7 @@ const CHANNEL_PRESETS: ChannelPreset[] = [
     protocol: 'openai',
     base_url: 'https://ark.cn-beijing.volces.com/api/v3',
     provider_code: 'doubao',
+    default_models: ['doubao-seed-2-0-pro', 'doubao-seed-1-6'],
   },
   {
     label: '智谱 GLM',
@@ -114,6 +142,7 @@ const CHANNEL_PRESETS: ChannelPreset[] = [
     protocol: 'openai',
     base_url: 'https://open.bigmodel.cn/api/paas/v4',
     provider_code: 'zhipu',
+    default_models: ['glm-4.5', 'glm-4.5-air'],
   },
   {
     label: 'Kimi',
@@ -122,6 +151,7 @@ const CHANNEL_PRESETS: ChannelPreset[] = [
     protocol: 'openai',
     base_url: 'https://api.moonshot.cn/v1',
     provider_code: 'kimi',
+    default_models: ['kimi-k2-0905-preview', 'moonshot-v1-auto'],
   },
   {
     label: '小米 MiMo',
@@ -130,8 +160,72 @@ const CHANNEL_PRESETS: ChannelPreset[] = [
     protocol: 'openai',
     base_url: 'https://api.xiaomimimo.com/v1',
     provider_code: 'mimo',
+    default_models: ['mimo-v2-flash'],
+  },
+  {
+    label: 'OpenRouter',
+    name: 'OpenRouter 官方聚合',
+    slug: 'openrouter',
+    protocol: 'openai',
+    base_url: 'https://openrouter.ai/api/v1',
+    provider_code: 'openrouter',
+    default_models: ['anthropic/claude-sonnet-4', 'openai/gpt-5', 'deepseek/deepseek-chat-v3'],
+  },
+  {
+    label: '阿里云百炼',
+    name: '阿里云百炼 (Qwen)',
+    slug: 'dashscope',
+    protocol: 'openai',
+    base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    provider_code: 'qwen',
+    default_models: ['qwen3-coder-plus', 'qwen-plus', 'qwen-max'],
+  },
+  {
+    label: '硅基流动',
+    name: 'SiliconFlow 硅基流动',
+    slug: 'siliconflow',
+    protocol: 'openai',
+    base_url: 'https://api.siliconflow.cn/v1',
+    provider_code: 'siliconflow',
+    default_models: ['deepseek-ai/DeepSeek-V3', 'deepseek-ai/DeepSeek-R1', 'Qwen/Qwen3-Coder-480B-A35B-Instruct'],
+  },
+  {
+    label: '腾讯云混元',
+    name: '腾讯云混元 API',
+    slug: 'hunyuan',
+    protocol: 'openai',
+    base_url: 'https://api.hunyuan.cloud.tencent.com/v1',
+    provider_code: 'tencent',
+    default_models: ['hunyuan-turbos-latest', 'hunyuan-t1-latest'],
+  },
+  {
+    label: 'Groq',
+    name: 'Groq 官方高速推理',
+    slug: 'groq',
+    protocol: 'openai',
+    base_url: 'https://api.groq.com/openai/v1',
+    provider_code: 'groq',
+    default_models: ['llama-3.3-70b-versatile', 'qwen/qwen3-32b'],
+  },
+  {
+    label: 'Ollama 本地',
+    name: 'Ollama 本地模型',
+    slug: 'ollama',
+    protocol: 'openai',
+    base_url: 'http://127.0.0.1:11434/v1',
+    provider_code: 'ollama',
+    default_models: ['qwen3:14b', 'deepseek-r1:14b'],
   },
 ]
+
+function parseModelsInput(raw: string): string[] {
+  const seen = new Set<string>()
+  for (const part of raw.split(/[\n,，]+/)) {
+    const s = part.trim()
+    if (s) seen.add(s)
+  }
+  return Array.from(seen)
+}
 
 export default function ProxyGatewayPage() {
   const [subTab, setSubTab] = useState<SubTab>('overview')
@@ -158,9 +252,21 @@ export default function ProxyGatewayPage() {
   const [chClearKey, setChClearKey] = useState(false)
   const [chProvider, setChProvider] = useState('')
   const [chPriority, setChPriority] = useState('100')
+  const [chWeight, setChWeight] = useState('1')
   const [chTimeout, setChTimeout] = useState('120')
+  const [chModelsText, setChModelsText] = useState('')
   const [pingMap, setPingMap] = useState<Record<number, ChannelPingResult | 'loading'>>({})
+  const [balanceMap, setBalanceMap] = useState<Record<number, ChannelBalanceResult | 'loading'>>({})
   const [confirmDelCh, setConfirmDelCh] = useState<number | null>(null)
+  const [healthStats, setHealthStats] = useState<ChannelHealthStat[]>([])
+  const [agentStatuses, setAgentStatuses] = useState<AgentConfigStatus[]>([])
+  const [applyingAgent, setApplyingAgent] = useState(false)
+
+  // Agent 一键接入向导状态
+  const [wizardAgent, setWizardAgent] = useState<AgentTarget>('claude_code')
+  const [wizardChannelSlug, setWizardChannelSlug] = useState<string>('') // '' = 全局智能路由
+  const [wizardModel, setWizardModel] = useState<string>('')
+  const [wizardKeyMode, setWizardKeyMode] = useState<string>('auto') // 'auto' | 'passthrough' | `vk:${id}`
 
   // 路由表单
   const [showRouteForm, setShowRouteForm] = useState(false)
@@ -172,9 +278,11 @@ export default function ProxyGatewayPage() {
   const [rtFallbacks, setRtFallbacks] = useState<number[]>([])
   const [rtRewriteModel, setRtRewriteModel] = useState('')
   const [rtPriority, setRtPriority] = useState('100')
+  const [rtLbStrategy, setRtLbStrategy] = useState<'failover' | 'weighted'>('failover')
 
   // 虚拟 Key 表单
   const [showKeyForm, setShowKeyForm] = useState(false)
+  const [vkEditId, setVkEditId] = useState<number | null>(null)
   const [vkName, setVkName] = useState('')
   const [vkSource, setVkSource] = useState('proxy')
   const [vkProject, setVkProject] = useState('')
@@ -182,6 +290,8 @@ export default function ProxyGatewayPage() {
   const [vkDaily, setVkDaily] = useState('')
   const [vkMonthly, setVkMonthly] = useState('')
   const [vkAction, setVkAction] = useState<'warn' | 'block'>('warn')
+  const [vkAllowedModels, setVkAllowedModels] = useState('')
+  const [vkAllowedChannels, setVkAllowedChannels] = useState<number[]>([])
   const [newlyCreatedKey, setNewlyCreatedKey] = useState<CreatedVirtualKey | null>(null)
 
   // 实时流量
@@ -198,13 +308,15 @@ export default function ProxyGatewayPage() {
   }, [])
 
   const loadAll = useCallback(async () => {
-    const [st, cfg, met, chs, rts, vks] = await Promise.all([
+    const [st, cfg, met, chs, rts, vks, hst, ast] = await Promise.all([
       gatewayStatus().catch(() => null),
       gatewayGetConfig().catch(() => null),
       gatewayMetrics().catch(() => null),
       gatewayListChannels().catch(() => []),
       gatewayListRoutes().catch(() => []),
       gatewayListVirtualKeys().catch(() => []),
+      gatewayChannelHealth(24).catch(() => []),
+      agentConfigStatus().catch(() => []),
     ])
     if (st) setStatus(st)
     if (cfg) setConfig(cfg)
@@ -212,6 +324,8 @@ export default function ProxyGatewayPage() {
     setChannels(chs)
     setRoutes(rts)
     setVkeys(vks)
+    setHealthStats(hst)
+    setAgentStatuses(ast)
   }, [])
 
   const loadLogs = useCallback(async () => {
@@ -237,7 +351,7 @@ export default function ProxyGatewayPage() {
       loadLogs()
       gatewayMetrics().then(setMetrics).catch(() => {})
     }, 3000)
-    return () => window.clearInterval(timer)
+  return () => window.clearInterval(timer)
   }, [autoRefreshLogs, subTab, loadLogs])
 
   const baseUrl = status?.base_url || `http://127.0.0.1:${config?.port ?? 8765}`
@@ -289,7 +403,9 @@ export default function ProxyGatewayPage() {
     setChClearKey(false)
     setChProvider(preset?.provider_code ?? '')
     setChPriority('100')
+    setChWeight('1')
     setChTimeout('120')
+    setChModelsText(preset?.default_models?.join(', ') ?? '')
     setShowChannelForm(true)
   }
 
@@ -303,7 +419,9 @@ export default function ProxyGatewayPage() {
     setChClearKey(false)
     setChProvider(ch.provider_code ?? '')
     setChPriority(String(ch.priority))
+    setChWeight(String(ch.weight ?? 1))
     setChTimeout(String(ch.timeout_secs))
+    setChModelsText((ch.models ?? []).join(', '))
     setShowChannelForm(true)
   }
 
@@ -317,6 +435,7 @@ export default function ProxyGatewayPage() {
               ? chApiKey.trim()
               : null
           : chApiKey.trim() || null
+      const parsedModels = parseModelsInput(chModelsText)
       await gatewayUpsertChannel({
         id: chEditId,
         name: chName,
@@ -326,8 +445,10 @@ export default function ProxyGatewayPage() {
         api_key: apiKeyPayload,
         provider_code: chProvider || null,
         priority: Number(chPriority) || 100,
+        weight: Math.max(1, Number(chWeight) || 1),
         timeout_secs: Number(chTimeout) || 120,
         enabled: true,
+        models: parsedModels,
       })
       setShowChannelForm(false)
       await loadAll()
@@ -342,12 +463,106 @@ export default function ProxyGatewayPage() {
     try {
       const res = await gatewayPingChannel(id)
       setPingMap((m) => ({ ...m, [id]: res }))
+      if (res.ok && res.models && res.models.length > 0) {
+        await loadAll()
+      }
     } catch (e) {
       setPingMap((m) => ({
         ...m,
-        [id]: { ok: false, status_code: null, latency_ms: 0, message: String(e) },
+        [id]: { ok: false, status_code: null, latency_ms: 0, message: String(e), models: [] },
       }))
     }
+  }
+
+  function supportsOfficialBalance(ch: ProxyChannel): boolean {
+    const low = `${ch.base_url} ${ch.provider_code ?? ''} ${ch.slug}`.toLowerCase()
+  return (
+      low.includes('deepseek') ||
+      low.includes('openrouter') ||
+      low.includes('siliconflow') ||
+      low.includes('moonshot') ||
+      low.includes('kimi')
+    )
+  }
+
+  async function handleCheckBalance(id: number) {
+    setBalanceMap((m) => ({ ...m, [id]: 'loading' }))
+    try {
+      const res = await gatewayCheckBalance(id)
+      setBalanceMap((m) => ({ ...m, [id]: res }))
+    } catch (e) {
+      setBalanceMap((m) => ({
+        ...m,
+        [id]: {
+          ok: false,
+          supported: true,
+          balance_text: null,
+          currency: null,
+          message: String(e),
+        },
+      }))
+    }
+  }
+
+  function quickCreateRouteFromModel(ch: ProxyChannel, modelId: string) {
+    setSubTab('routes')
+    setRtEditId(null)
+    setRtName(`${ch.name} · ${modelId}`)
+    setRtMatchType('model_exact')
+    setRtPattern(modelId)
+    setRtTargetId(ch.id)
+    setRtFallbacks([])
+    setRtRewriteModel('')
+    setRtPriority('100')
+    setShowRouteForm(true)
+  }
+
+  function applyRouteTemplate(kind: 'claude_to_openai' | 'to_gemini' | 'catch_all') {
+    if (kind === 'to_gemini') {
+      const gemCh = channels.find((c) => c.enabled && c.protocol === 'gemini')
+      if (!gemCh) {
+        notify('err', '请先在「上游渠道」中添加并启用 Google Gemini 渠道')
+        return
+      }
+      setRtEditId(null)
+      setRtName(`通用 Agent → ${gemCh.name}`)
+      setRtMatchType('model_glob')
+      setRtPattern('gemini-*')
+      setRtTargetId(gemCh.id)
+      setRtFallbacks([])
+      setRtRewriteModel(gemCh.models?.[0] || 'gemini-2.5-flash')
+      setRtPriority('40')
+      setRtLbStrategy('failover')
+      setShowRouteForm(true)
+      return
+    }
+    const firstOpenAi = channels.find((c) => c.enabled && c.protocol === 'openai') ?? channels[0]
+    if (!firstOpenAi) {
+      notify('err', '请先在「上游渠道」中添加至少一个渠道')
+      return
+    }
+    setRtEditId(null)
+    if (kind === 'claude_to_openai') {
+      const defaultModel = firstOpenAi.models?.[0] || 'deepseek-chat'
+      setRtName(`Claude Code → ${firstOpenAi.name}`)
+      setRtMatchType('model_glob')
+      setRtPattern('claude-*')
+      setRtTargetId(firstOpenAi.id)
+      setRtFallbacks([])
+      setRtRewriteModel(defaultModel)
+      setRtPriority('50')
+      setRtLbStrategy('failover')
+    } else {
+      setRtName(`默认兜底 → ${firstOpenAi.name}`)
+      setRtMatchType('model_glob')
+      setRtPattern('*')
+      setRtTargetId(firstOpenAi.id)
+      setRtFallbacks([])
+      setRtRewriteModel('')
+      setRtPriority('999')
+      setRtLbStrategy('failover')
+    }
+    setShowRouteForm(true)
   }
 
   async function handleToggleChannel(ch: ProxyChannel) {
@@ -391,6 +606,7 @@ export default function ProxyGatewayPage() {
     setRtFallbacks([])
     setRtRewriteModel('')
     setRtPriority('100')
+    setRtLbStrategy('failover')
     setShowRouteForm(true)
   }
 
@@ -403,6 +619,7 @@ export default function ProxyGatewayPage() {
     setRtFallbacks(r.fallback_channel_ids)
     setRtRewriteModel(r.rewrite_model ?? '')
     setRtPriority(String(r.priority))
+    setRtLbStrategy(r.lb_strategy === 'weighted' ? 'weighted' : 'failover')
     setShowRouteForm(true)
   }
 
@@ -422,6 +639,7 @@ export default function ProxyGatewayPage() {
         rewrite_model: rtRewriteModel.trim() || null,
         priority: Number(rtPriority) || 100,
         enabled: true,
+        lb_strategy: rtLbStrategy,
       })
       setShowRouteForm(false)
       await loadAll()
@@ -442,27 +660,81 @@ export default function ProxyGatewayPage() {
   }
 
   // --- 虚拟 Key 操作 ---
-  async function handleCreateVKey() {
+  function openNewVKey() {
+    setVkEditId(null)
+    setVkName('')
+    setVkSource('proxy')
+    setVkProject('')
+    setVkRpm('')
+    setVkDaily('')
+    setVkMonthly('')
+    setVkAction('warn')
+    setVkAllowedModels('')
+    setVkAllowedChannels([])
+    setShowKeyForm(true)
+  }
+
+  function openEditVKey(vk: ProxyVirtualKey) {
+    setVkEditId(vk.id)
+    setVkName(vk.name)
+    setVkSource(vk.source_tag || 'proxy')
+    setVkProject(vk.project ?? '')
+    setVkRpm(vk.rpm_limit != null ? String(vk.rpm_limit) : '')
+    setVkDaily(vk.daily_budget_usd != null ? String(vk.daily_budget_usd) : '')
+    setVkMonthly(vk.monthly_budget_usd != null ? String(vk.monthly_budget_usd) : '')
+    setVkAction((vk.budget_action === 'block' ? 'block' : 'warn') as 'warn' | 'block')
+    setVkAllowedModels((vk.allowed_models ?? []).join(', '))
+    setVkAllowedChannels(vk.allowed_channel_ids ?? [])
+    setShowKeyForm(true)
+  }
+
+  async function handleSaveVKey() {
     try {
-      const created = await gatewayCreateVirtualKey({
-        name: vkName,
-        source_tag: vkSource || 'proxy',
-        project: vkProject.trim() || null,
-        enabled: true,
-        rpm_limit: vkRpm ? Number(vkRpm) : null,
-        daily_budget_usd: vkDaily ? Number(vkDaily) : null,
-        monthly_budget_usd: vkMonthly ? Number(vkMonthly) : null,
-        budget_action: vkAction,
-      })
-      setNewlyCreatedKey(created)
-      setShowKeyForm(false)
-      setVkName('')
-      setVkProject('')
-      setVkRpm('')
-      setVkDaily('')
-      setVkMonthly('')
-      await loadAll()
-      notify('ok', '虚拟 Key 已签发，请立即复制保存')
+      const allowedList = parseModelsInput(vkAllowedModels)
+      if (vkEditId !== null) {
+        const existing = vkeys.find((v) => v.id === vkEditId)
+        await gatewayUpdateVirtualKey({
+          id: vkEditId,
+          name: vkName,
+          source_tag: vkSource || 'proxy',
+          project: vkProject.trim() || null,
+          enabled: existing ? existing.enabled : true,
+          rpm_limit: vkRpm ? Number(vkRpm) : null,
+          daily_budget_usd: vkDaily ? Number(vkDaily) : null,
+          monthly_budget_usd: vkMonthly ? Number(vkMonthly) : null,
+          budget_action: vkAction,
+          allowed_models: allowedList,
+          allowed_channel_ids: vkAllowedChannels,
+        })
+        setShowKeyForm(false)
+        setVkEditId(null)
+        await loadAll()
+        notify('ok', '虚拟 Key 策略已更新')
+      } else {
+        const created = await gatewayCreateVirtualKey({
+          name: vkName,
+          source_tag: vkSource || 'proxy',
+          project: vkProject.trim() || null,
+          enabled: true,
+          rpm_limit: vkRpm ? Number(vkRpm) : null,
+          daily_budget_usd: vkDaily ? Number(vkDaily) : null,
+          monthly_budget_usd: vkMonthly ? Number(vkMonthly) : null,
+          budget_action: vkAction,
+          allowed_models: allowedList,
+          allowed_channel_ids: vkAllowedChannels,
+        })
+        setNewlyCreatedKey(created)
+        setShowKeyForm(false)
+        setVkName('')
+        setVkProject('')
+        setVkRpm('')
+        setVkDaily('')
+        setVkMonthly('')
+        setVkAllowedModels('')
+        setVkAllowedChannels([])
+        await loadAll()
+        notify('ok', '虚拟 Key 已签发，请立即复制保存')
+      }
     } catch (e) {
       notify('err', String(e))
     }
@@ -513,9 +785,151 @@ export default function ProxyGatewayPage() {
     return `${((metrics.success_requests_24h / metrics.total_requests_24h) * 100).toFixed(1)}%`
   }, [metrics])
 
-  const claudeCodeSnippet = `# 让 Claude Code 通过本地反向代理调用 DeepSeek / GLM / OpenAI 等任意模型\nexport ANTHROPIC_BASE_URL="${baseUrl}"\nexport ANTHROPIC_AUTH_TOKEN="${newlyCreatedKey?.plain_key || 'sk-tut-你的本地虚拟Key或上游Key'}"`
+  // 所有可用模型（用于接入向导下拉推荐）
+  const availableModels = useMemo(() => {
+    const set = new Set<string>()
+    const selectedCh = wizardChannelSlug
+      ? channels.find((c) => c.slug === wizardChannelSlug)
+      : null
+    if (selectedCh) {
+      for (const m of selectedCh.models ?? []) set.add(m)
+    } else {
+      for (const c of channels.filter((x) => x.enabled)) {
+        for (const m of c.models ?? []) set.add(m)
+      }
+      for (const r of routes.filter((x) => x.enabled)) {
+        if (r.match_type === 'model_exact' && r.match_pattern.trim()) {
+          set.add(r.match_pattern.trim())
+        }
+        if (r.rewrite_model?.trim()) set.add(r.rewrite_model.trim())
+      }
+    }
+    return Array.from(set)
+  }, [channels, routes, wizardChannelSlug])
 
-  const openaiSnippet = `from openai import OpenAI\n\nclient = OpenAI(\n    base_url="${baseUrl}/v1",\n    api_key="${newlyCreatedKey?.plain_key || 'sk-tut-你的本地虚拟Key或上游Key'}",\n)`
+  const effectiveWizardBase = wizardChannelSlug
+    ? `${baseUrl}/p/${wizardChannelSlug}`
+    : baseUrl
+  const effectiveWizardOpenAiBase = `${effectiveWizardBase}/v1`
+  const effectiveWizardModel =
+    wizardModel.trim() || availableModels[0] || 'deepseek-chat'
+  const effectiveWizardKey = useMemo(() => {
+    if (wizardKeyMode === 'passthrough') {
+      return 'sk-你的上游官方API-Key'
+    }
+    if (wizardKeyMode === 'auto') {
+      if (newlyCreatedKey?.plain_key) return newlyCreatedKey.plain_key
+      if (vkeys.length > 0) return `${vkeys[0].key_prefix}...(替换为你保存的完整虚拟Key)`
+      return 'sk-tut-你的本地虚拟Key或上游Key'
+    }
+    const id = Number(wizardKeyMode.replace('vk:', ''))
+    if (newlyCreatedKey && newlyCreatedKey.key.id === id) {
+      return newlyCreatedKey.plain_key
+    }
+    const found = vkeys.find((v) => v.id === id)
+    return found
+      ? `${found.key_prefix}...(替换为你保存的完整虚拟Key)`
+      : 'sk-tut-你的本地虚拟Key'
+  }, [wizardKeyMode, newlyCreatedKey, vkeys])
+
+  const wizardSnippet = useMemo(() => {
+    switch (wizardAgent) {
+      case 'claude_code':
+        return {
+          title: 'Claude Code 接入（支持直接跨协议调用 OpenAI / DeepSeek / 智谱 / 百炼）',
+          tip: '若上游是 OpenAI 兼容渠道，建议在「路由与互转」中一键添加「Claude Code → OpenAI 渠道」规则并填写目标模型名，网关会自动完成 Anthropic ↔ OpenAI 双向流式转换。',
+          code: `# PowerShell (Windows)\n$env:ANTHROPIC_BASE_URL="${effectiveWizardBase}"\n$env:ANTHROPIC_AUTH_TOKEN="${effectiveWizardKey}"\nclaude\n\n# Bash / macOS / Linux\nexport ANTHROPIC_BASE_URL="${effectiveWizardBase}"\nexport ANTHROPIC_AUTH_TOKEN="${effectiveWizardKey}"\nclaude`,
+        }
+      case 'codex':
+        return {
+          title: 'Codex CLI 接入（~/.codex/config.toml）',
+          tip: '先将虚拟 Key 或上游 Key 写入环境变量 TUT_GATEWAY_KEY，再把下方片段加入 ~/.codex/config.toml，即可把 Codex 流量安全路由到你的官方 API 池。',
+          code: `# ~/.codex/config.toml\nmodel_provider = "tut_gateway"\nmodel = "${effectiveWizardModel}"\n\n[model_providers.tut_gateway]\nname = "Token Usage Tracker Gateway"\nbase_url = "${effectiveWizardOpenAiBase}"\nenv_key = "TUT_GATEWAY_KEY"\nwire_api = "responses"\n\n# 终端启动前设置环境变量 (PowerShell):\n# $env:TUT_GATEWAY_KEY="${effectiveWizardKey}"`,
+        }
+      case 'opencode':
+        return {
+          title: 'OpenCode / MiMo Code 接入（opencode.json）',
+          tip: '网关已内置标准 GET /v1/models 聚合端点，OpenCode 接入后可自动识别你配置的模型列表并精确计量费用。',
+          code: `{\n  "$schema": "https://opencode.ai/config.json",\n  "provider": {\n    "tut-gateway": {\n      "npm": "@ai-sdk/openai-compatible",\n      "name": "Local Safe API Gateway",\n      "options": {\n        "baseURL": "${effectiveWizardOpenAiBase}",\n        "apiKey": "${effectiveWizardKey}"\n      },\n      "models": {\n        "${effectiveWizardModel}": { "name": "${effectiveWizardModel}" }\n      }\n    }\n  }\n}`,
+        }
+      case 'cursor_cline':
+        return {
+          title: 'Cursor / Cline / Roo Code / Cherry Studio 通用配置',
+          tip: '在客户端的 Custom OpenAI / OpenAI Compatible 设置页填入以下三项即可；点击测试/刷新模型会自动拉取网关聚合的 /v1/models。',
+          code: `API Provider : OpenAI Compatible\nBase URL     : ${effectiveWizardOpenAiBase}\nAPI Key      : ${effectiveWizardKey}\nModel ID     : ${effectiveWizardModel}\n\n# 验证聚合模型列表 (PowerShell):\nInvoke-RestMethod -Uri "${effectiveWizardOpenAiBase}/models" -Headers @{ Authorization = "Bearer ${effectiveWizardKey}" }`,
+        }
+      case 'hermes':
+        return {
+          title: 'Hermes Agent 接入（~/.hermes/config.yaml）',
+          tip: '把 Hermes 的 custom_provider 指向本地网关，可统一复用你托管的多个官方 API 渠道，并享受 RPM 限流、预算熔断与 429 自动 Failover。',
+          code: `# ~/.hermes/config.yaml\nmodel:\n  provider: custom\n  base_url: "${effectiveWizardOpenAiBase}"\n  api_key: "${effectiveWizardKey}"\n  default: "${effectiveWizardModel}"`,
+        }
+      case 'mcp':
+        return {
+          title: '内置只读 MCP Server 接入（POST /mcp）',
+          tip: '把本机 Token 用量、项目花费与渠道体检数据暴露为标准只读 MCP 工具（get_usage_overview / get_top_projects_and_models / get_gateway_channel_health / get_recent_usage），让 Claude Code / Antigravity / Cursor 直接回答“今天花了多少钱”。',
+          code: `{\n  "mcpServers": {\n    "token-usage-tracker": {\n      "type": "http",\n      "url": "${baseUrl}/mcp",\n      "headers": {\n        "Authorization": "Bearer ${effectiveWizardKey}"\n      }\n    }\n  }\n}`,
+        }
+      case 'python':
+      default:
+        return {
+          title: 'Python / Node.js OpenAI SDK 接入',
+          tip: `只需改一行 base_url 即可接入；也支持按渠道前缀直连：${baseUrl}/p/<slug>/v1、${baseUrl}/doubao、${baseUrl}/gemini/v1beta。`,
+          code: `from openai import OpenAI\n\nclient = OpenAI(\n    base_url="${effectiveWizardOpenAiBase}",\n    api_key="${effectiveWizardKey}",\n)\n\nresp = client.chat.completions.create(\n    model="${effectiveWizardModel}",\n    messages=[{"role": "user", "content": "Hello!"}],\n    stream=True,\n)\nfor chunk in resp:\n    if chunk.choices and chunk.choices[0].delta.content:\n        print(chunk.choices[0].delta.content, end="", flush=True)`,
+        }
+    }
+  }, [
+    wizardAgent,
+    effectiveWizardBase,
+    effectiveWizardOpenAiBase,
+    effectiveWizardKey,
+    effectiveWizardModel,
+    baseUrl,
+  ])
+
+  const currentAgentStatus = useMemo(
+    () => agentStatuses.find((a) => a.target === wizardAgent) ?? null,
+    [agentStatuses, wizardAgent],
+  )
+
+  const canAutoWriteAgent =
+    wizardAgent === 'claude_code' ||
+    wizardAgent === 'codex' ||
+    wizardAgent === 'opencode' ||
+    wizardAgent === 'hermes'
+
+  async function handleApplyAgentConfig() {
+    if (!canAutoWriteAgent) return
+    setApplyingAgent(true)
+    try {
+      const res = await agentApplyConfig({
+        target: wizardAgent,
+        base_url: effectiveWizardBase,
+        api_key: effectiveWizardKey,
+        model: effectiveWizardModel,
+      })
+      await loadAll()
+      notify('ok', res.message)
+    } catch (e) {
+      notify('err', String(e))
+    } finally {
+      setApplyingAgent(false)
+    }
+  }
+
+  async function handleRollbackAgentConfig() {
+    if (!canAutoWriteAgent) return
+    setApplyingAgent(true)
+    try {
+      const msg = await agentRollbackConfig(wizardAgent)
+      await loadAll()
+      notify('ok', msg)
+    } catch (e) {
+      notify('err', String(e))
+    } finally {
+      setApplyingAgent(false)
+    }
+  }
 
   return (
     <div className="page-wrap">
@@ -740,41 +1154,235 @@ export default function ProxyGatewayPage() {
             </div>
           )}
 
-          {/* 快速接入示例 */}
-          <div className="gw-two-col">
-            <div className="card">
-              <div className="card-head">
-                <h3>Claude Code 跨协议接入（Anthropic → 任意上游）</h3>
-                <button
-                  className="btn-ghost"
-                  onClick={() => copyText('snip-cc', claudeCodeSnippet)}
-                >
-                  {copiedKey === 'snip-cc' ? <Check size={13} /> : <Copy size={13} />}
-                  <span>复制</span>
-                </button>
+          {/* Agent 一键接入向导 */}
+          <div className="card">
+            <div className="card-head">
+              <div>
+                <h3 style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <Terminal size={16} />
+                  <span>Agent 一键接入向导（安全官方 API 统一分发）</span>
+                </h3>
+                <p className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+                  将你合法托管的官方 API 渠道通过本地网关暴露给任意 Agent，内置 <code>GET /v1/models</code> 聚合发现、跨协议互转、虚拟 Key 预算熔断与 Failover
+                </p>
               </div>
-              <pre className="gw-code">{claudeCodeSnippet}</pre>
-              <p className="muted" style={{ fontSize: 12, marginTop: 8 }}>
-                在「路由与互转」中将 <code>claude-*</code> 指向 DeepSeek / 智谱 / OpenAI 渠道并填写重写模型名，即可零改动让 Claude Code 调用国产模型。
-              </p>
+              <button
+                className="btn-primary"
+                onClick={() => copyText('wizard-snip', wizardSnippet.code)}
+              >
+                {copiedKey === 'wizard-snip' ? <Check size={14} /> : <Copy size={14} />}
+                <span>{copiedKey === 'wizard-snip' ? '已复制配置' : '复制配置'}</span>
+              </button>
             </div>
 
-            <div className="card">
-              <div className="card-head">
-                <h3>OpenAI / Cursor / 通用 SDK 接入</h3>
+            <div className="gw-preset-row" style={{ marginBottom: 12 }}>
+              {(
+                [
+                  ['claude_code', 'Claude Code'],
+                  ['codex', 'Codex CLI'],
+                  ['opencode', 'OpenCode / MiMo'],
+                  ['cursor_cline', 'Cursor / Cline / Roo'],
+                  ['hermes', 'Hermes Agent'],
+                  ['python', 'Python SDK'],
+                  ['mcp', '只读 MCP (/mcp)'],
+                ] as const
+              ).map(([id, label]) => (
                 <button
-                  className="btn-ghost"
-                  onClick={() => copyText('snip-oai', openaiSnippet)}
+                  key={id}
+                  className={`btn-chip ${wizardAgent === id ? 'active' : ''}`}
+                  style={
+                    wizardAgent === id
+                      ? {
+                          borderColor: 'var(--accent)',
+                          background: 'var(--accent-soft, rgba(99,102,241,0.16))',
+                          color: 'var(--text-primary)',
+                        }
+                      : undefined
+                  }
+                  onClick={() => setWizardAgent(id)}
                 >
-                  {copiedKey === 'snip-oai' ? <Check size={13} /> : <Copy size={13} />}
-                  <span>复制</span>
+                  {label}
                 </button>
-              </div>
-              <pre className="gw-code">{openaiSnippet}</pre>
-              <p className="muted" style={{ fontSize: 12, marginTop: 8 }}>
-                也支持直接指定渠道前缀：<code>{baseUrl}/p/&lt;slug&gt;/v1</code>、<code>{baseUrl}/doubao</code>、<code>{baseUrl}/gemini/v1beta</code>。
-              </p>
+              ))}
             </div>
+
+            <div className="gw-form-grid" style={{ marginBottom: 12 }}>
+              <label className="gw-field">
+                <span>路由入口</span>
+                <select
+                  value={wizardChannelSlug}
+                  onChange={(e) => setWizardChannelSlug(e.target.value)}
+                >
+                  <option value="">全局智能路由（按模型自动匹配 + Failover）</option>
+                  {channels
+                    .filter((c) => c.enabled)
+                    .map((c) => (
+                      <option key={c.id} value={c.slug}>
+                        直连渠道 /p/{c.slug}（{c.name}）
+                      </option>
+                    ))}
+                </select>
+              </label>
+
+              <label className="gw-field">
+                <span>认证凭证</span>
+                <select
+                  value={wizardKeyMode}
+                  onChange={(e) => setWizardKeyMode(e.target.value)}
+                >
+                  <option value="auto">
+                    {newlyCreatedKey
+                      ? `刚签发: ${newlyCreatedKey.key.name} (自动代入明文)`
+                      : vkeys.length > 0
+                        ? `默认虚拟 Key (${vkeys[0].name})`
+                        : '虚拟 Key / 上游 Key 占位'}
+                  </option>
+                  {vkeys.map((vk) => (
+                    <option key={vk.id} value={`vk:${vk.id}`}>
+                      虚拟 Key: {vk.name} ({vk.key_prefix})
+                    </option>
+                  ))}
+                  <option value="passthrough">透传客户端自带官方 Key</option>
+                </select>
+              </label>
+
+              <label className="gw-field">
+                <span>目标模型名</span>
+                <input
+                  list="gw-wizard-models"
+                  placeholder={availableModels[0] || 'deepseek-chat'}
+                  value={wizardModel}
+                  onChange={(e) => setWizardModel(e.target.value)}
+                />
+                <datalist id="gw-wizard-models">
+                  {availableModels.map((m) => (
+                    <option key={m} value={m} />
+                  ))}
+                </datalist>
+              </label>
+            </div>
+
+            <div style={{ fontSize: 12, fontWeight: 500, marginBottom: 6 }}>
+              {wizardSnippet.title}
+            </div>
+            <pre className="gw-code">{wizardSnippet.code}</pre>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                flexWrap: 'wrap',
+                marginTop: 8,
+              }}
+            >
+              <p className="muted" style={{ fontSize: 12, margin: 0, flex: 1 }}>
+                {wizardSnippet.tip}
+              </p>
+              {canAutoWriteAgent && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <button
+                    className="btn-primary"
+                    disabled={applyingAgent}
+                    onClick={handleApplyAgentConfig}
+                    title={
+                      currentAgentStatus
+                        ? `写入 ${currentAgentStatus.path}（写入前自动生成 .tut-backup 备份）`
+                        : '自动备份并写入配置文件'
+                    }
+                  >
+                    <Upload size={13} />
+                    <span>{applyingAgent ? '写入中...' : '一键备份并写入配置'}</span>
+                  </button>
+                  {currentAgentStatus?.has_backup && (
+                    <button
+                      className="btn-ghost"
+                      disabled={applyingAgent}
+                      onClick={handleRollbackAgentConfig}
+                      title="从 .tut-backup 恢复原配置"
+                    >
+                      <RotateCcw size={13} />
+                      <span>一键回滚</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* 渠道性能体检面板（速度 × 稳定性 × 价格） */}
+          <div className="card">
+            <div className="card-head">
+              <div>
+                <h3>渠道性能体检（近 24h · 速度 × 稳定性 × 价格）</h3>
+                <p className="muted" style={{ fontSize: 12 }}>
+                  横向对比各上游渠道的首字延迟 (TTFT)、成功率、Failover 次数与百万 Token 均价，辅助优化路由与权重
+                </p>
+              </div>
+              <button
+                className="btn-ghost"
+                onClick={() => gatewayChannelHealth(24).then(setHealthStats).catch(() => {})}
+              >
+                <RefreshCw size={13} />
+                <span>刷新体检</span>
+              </button>
+            </div>
+            {healthStats.length === 0 ? (
+              <div className="muted" style={{ fontSize: 12, padding: '8px 0' }}>
+                近 24 小时暂无代理流量；通过网关发起几次调用后这里将自动生成各渠道性能对比。
+              </div>
+            ) : (
+              <div style={{ overflowX: 'auto' }}>
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>上游渠道</th>
+                      <th>请求数</th>
+                      <th>成功率</th>
+                      <th>平均 TTFT</th>
+                      <th>平均总耗时</th>
+                      <th>Failover</th>
+                      <th>吞吐 Token</th>
+                      <th>估算费用</th>
+                      <th>均价 / 1M</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {healthStats.map((row) => (
+                      <tr key={`${row.channel_id ?? 'x'}-${row.channel_name}`}>
+                        <td><strong>{row.channel_name}</strong></td>
+                        <td className="mono tabular-nums">{row.total_requests}</td>
+                        <td
+                          className="mono tabular-nums"
+                          style={{
+                            color:
+                              row.success_rate >= 98
+                                ? 'var(--ok, #10b981)'
+                                : row.success_rate >= 90
+                                  ? 'var(--warn, #f59e0b)'
+                                  : 'var(--danger, #ef4444)',
+                          }}
+                        >
+                          {row.success_rate.toFixed(1)}%
+                        </td>
+                        <td className="mono tabular-nums">
+                          {row.avg_ttft_ms != null ? `${Math.round(row.avg_ttft_ms)} ms` : '—'}
+                        </td>
+                        <td className="mono tabular-nums">
+                          {row.avg_total_ms != null ? `${Math.round(row.avg_total_ms)} ms` : '—'}
+                        </td>
+                        <td className="mono tabular-nums">{row.failover_count}</td>
+                        <td className="mono tabular-nums">{fmtTokens(row.total_tokens)}</td>
+                        <td className="mono tabular-nums">${row.total_cost_usd.toFixed(4)}</td>
+                        <td className="mono tabular-nums">
+                          {row.cost_per_mtok_usd != null ? `$${row.cost_per_mtok_usd.toFixed(3)}` : '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -857,20 +1465,23 @@ export default function ProxyGatewayPage() {
                       onChange={(e) => setChBaseUrl(e.target.value)}
                     />
                   </label>
-                  <label className="gw-field">
+                  <label className="gw-field" style={{ gridColumn: '1 / -1' }}>
                     <span>
-                      上游 API Key（可选；留空 = 透传客户端 Key）
+                      上游 API Key 池（可选；留空 = 透传客户端 Key；支持<strong>每行一把 Key</strong> 自动轮询 &amp; 429 自动换 Key）
                     </span>
-                    <input
-                      type="password"
+                    <textarea
+                      rows={2}
                       placeholder={
-                        chEditId ? '留空保持原 Key 不变，输入新 Key 覆盖' : 'sk-... (留空即透传)'
+                        chEditId
+                          ? '留空保持原 Key 不变；输入一把或多把 Key（每行一把）将覆盖原密钥池'
+                          : 'sk-key1\nsk-key2（可填多行，遇 429 自动轮换下一把 Key）'
                       }
                       value={chApiKey}
                       onChange={(e) => {
                         setChApiKey(e.target.value)
                         if (e.target.value) setChClearKey(false)
                       }}
+                      style={{ fontFamily: 'var(--font-mono)', fontSize: 12 }}
                     />
                   </label>
                   <label className="gw-field">
@@ -890,6 +1501,16 @@ export default function ProxyGatewayPage() {
                     />
                   </label>
                   <label className="gw-field">
+                    <span>负载权重（加权分流用，默认 1）</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={100}
+                      value={chWeight}
+                      onChange={(e) => setChWeight(e.target.value)}
+                    />
+                  </label>
+                  <label className="gw-field">
                     <span>超时时间（秒）</span>
                     <input
                       type="number"
@@ -897,6 +1518,16 @@ export default function ProxyGatewayPage() {
                       max={600}
                       value={chTimeout}
                       onChange={(e) => setChTimeout(e.target.value)}
+                    />
+                  </label>
+                  <label className="gw-field" style={{ gridColumn: '1 / -1' }}>
+                    <span>
+                      对外暴露的模型列表（可选，逗号分隔；点击「测速」时也会自动从上游 /models 拉取更新）
+                    </span>
+                    <input
+                      placeholder="例如 deepseek-chat, deepseek-reasoner"
+                      value={chModelsText}
+                      onChange={(e) => setChModelsText(e.target.value)}
                     />
                   </label>
                 </div>
@@ -933,7 +1564,9 @@ export default function ProxyGatewayPage() {
               <div className="gw-card-list">
                 {channels.map((ch) => {
                   const ping = pingMap[ch.id]
-                  return (
+                  const bal = balanceMap[ch.id]
+                  const canBalance = ch.has_api_key && supportsOfficialBalance(ch)
+  return (
                     <div key={ch.id} className={`gw-item-card ${!ch.enabled ? 'is-disabled' : ''}`}>
                       <div className="gw-item-main">
                         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -951,7 +1584,7 @@ export default function ProxyGatewayPage() {
                           )}
                         </div>
                         <div className="muted mono" style={{ fontSize: 12, marginTop: 4 }}>
-                          {ch.base_url} · 超时 {ch.timeout_secs}s · 优先级 {ch.priority}
+                          {ch.base_url} · 超时 {ch.timeout_secs}s · 优先级 {ch.priority} · 权重 {ch.weight ?? 1}
                         </div>
                         {ping && ping !== 'loading' && (
                           <div
@@ -964,6 +1597,55 @@ export default function ProxyGatewayPage() {
                             {ping.ok ? '● 连通正常' : '● 连通异常'} ({ping.latency_ms} ms) — {ping.message}
                           </div>
                         )}
+                        {bal && bal !== 'loading' && (
+                          <div
+                            style={{
+                              fontSize: 12,
+                              marginTop: 4,
+                              color: bal.ok ? 'var(--accent-fg, #6366f1)' : 'var(--danger, #ef4444)',
+                            }}
+                          >
+                            {bal.ok ? `💰 ${bal.message}` : `⚠ ${bal.message}`}
+                          </div>
+                        )}
+                        {ch.models && ch.models.length > 0 && (
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: 6,
+                              flexWrap: 'wrap',
+                              marginTop: 8,
+                            }}
+                          >
+                            <span className="muted" style={{ fontSize: 11 }}>
+                              模型 ({ch.models.length})：
+                            </span>
+                            {ch.models.slice(0, 8).map((m) => (
+                              <button
+                                key={m}
+                                className="btn-chip"
+                                style={{ fontSize: 11, padding: '2px 7px' }}
+                                title="点击复制模型名；Shift+点击快速为其新建路由"
+                                onClick={(e) => {
+                                  if (e.shiftKey) {
+                                    quickCreateRouteFromModel(ch, m)
+                                  } else {
+                                    copyText(`m-${ch.id}-${m}`, m)
+                                    notify('ok', `已复制模型名: ${m}（Shift+点击可快速建路由）`)
+                                  }
+                                }}
+                              >
+                                <span className="mono">{m}</span>
+                              </button>
+                            ))}
+                            {ch.models.length > 8 && (
+                              <span className="muted" style={{ fontSize: 11 }}>
+                                +{ch.models.length - 8} 个已聚合至 /v1/models
+                              </span>
+                            )}
+                          </div>
+                        )}
                       </div>
 
                       <div className="gw-item-actions">
@@ -971,11 +1653,22 @@ export default function ProxyGatewayPage() {
                           className="btn-ghost"
                           disabled={ping === 'loading'}
                           onClick={() => handlePingChannel(ch.id)}
-                          title="测试上游连通性"
+                          title="测试上游连通性并自动拉取 /models 列表"
                         >
                           <Wifi size={13} />
-                          <span>{ping === 'loading' ? '测试中...' : '测速'}</span>
+                          <span>{ping === 'loading' ? '检测中...' : '测速 / 拉模型'}</span>
                         </button>
+                        {canBalance && (
+                          <button
+                            className="btn-ghost"
+                            disabled={bal === 'loading'}
+                            onClick={() => handleCheckBalance(ch.id)}
+                            title="查询该上游官方账户剩余余额"
+                          >
+                            <Wallet size={13} />
+                            <span>{bal === 'loading' ? '查询中...' : '查余额'}</span>
+                          </button>
+                        )}
                         <button className="btn-ghost" onClick={() => handleToggleChannel(ch)}>
                           {ch.enabled ? '禁用' : '启用'}
                         </button>
@@ -1024,6 +1717,30 @@ export default function ProxyGatewayPage() {
               <button className="btn-primary" onClick={openNewRoute}>
                 <Plus size={14} />
                 <span>新建路由</span>
+              </button>
+            </div>
+
+            <div className="gw-preset-row">
+              <span className="muted" style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <Sparkles size={12} /> 常用场景模板：
+              </span>
+              <button
+                className="btn-chip"
+                onClick={() => applyRouteTemplate('claude_to_openai')}
+              >
+                + Claude Code → OpenAI/国产渠道（自动跨协议）
+              </button>
+              <button
+                className="btn-chip"
+                onClick={() => applyRouteTemplate('to_gemini')}
+              >
+                + 通用 Agent → Gemini 渠道（OpenAI/Anthropic 自动转 Gemini）
+              </button>
+              <button
+                className="btn-chip"
+                onClick={() => applyRouteTemplate('catch_all')}
+              >
+                + 全模型默认兜底路由 (*)
               </button>
             </div>
 
@@ -1095,6 +1812,18 @@ export default function ProxyGatewayPage() {
                       onChange={(e) => setRtPriority(e.target.value)}
                     />
                   </label>
+                  <label className="gw-field">
+                    <span>多渠道调度策略</span>
+                    <select
+                      value={rtLbStrategy}
+                      onChange={(e) =>
+                        setRtLbStrategy(e.target.value as 'failover' | 'weighted')
+                      }
+                    >
+                      <option value="failover">主备故障切换 (Failover)</option>
+                      <option value="weighted">按渠道权重加权负载均衡 (Weighted)</option>
+                    </select>
+                  </label>
                 </div>
 
                 {channels.length > 1 && (
@@ -1107,7 +1836,7 @@ export default function ProxyGatewayPage() {
                         .filter((c) => c.id !== rtTargetId)
                         .map((c) => {
                           const checked = rtFallbacks.includes(c.id)
-                          return (
+  return (
                             <label key={c.id} className="btn-chip" style={{ cursor: 'pointer' }}>
                               <input
                                 type="checkbox"
@@ -1151,7 +1880,7 @@ export default function ProxyGatewayPage() {
               <div className="gw-card-list">
                 {routes.map((r) => {
                   const target = channelNameById.get(r.target_channel_id)
-                  return (
+  return (
                     <div key={r.id} className="gw-item-card">
                       <div className="gw-item-main">
                         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -1167,6 +1896,9 @@ export default function ProxyGatewayPage() {
                             <span className="gw-key-badge passthrough">
                               重写模型 → {r.rewrite_model}
                             </span>
+                          )}
+                          {r.lb_strategy === 'weighted' && (
+                            <span className="gw-key-badge warn">加权负载均衡</span>
                           )}
                         </div>
                         {r.fallback_channel_ids.length > 0 && (
@@ -1233,7 +1965,7 @@ export default function ProxyGatewayPage() {
                   为不同工具或项目签发独立 <code>sk-tut-...</code> 令牌，自动归因项目并控制 RPM 与日/月预算
                 </p>
               </div>
-              <button className="btn-primary" onClick={() => setShowKeyForm(true)}>
+              <button className="btn-primary" onClick={openNewVKey}>
                 <Plus size={14} />
                 <span>签发虚拟 Key</span>
               </button>
@@ -1242,8 +1974,14 @@ export default function ProxyGatewayPage() {
             {showKeyForm && (
               <div className="gw-inline-panel">
                 <div className="card-head" style={{ marginBottom: 12 }}>
-                  <h4>签发新的本地虚拟 Key</h4>
-                  <button className="btn-ghost" onClick={() => setShowKeyForm(false)}>
+                  <h4>{vkEditId ? '编辑虚拟 Key 策略' : '签发新的本地虚拟 Key'}</h4>
+                  <button
+                    className="btn-ghost"
+                    onClick={() => {
+                      setShowKeyForm(false)
+                      setVkEditId(null)
+                    }}
+                  >
                     <X size={14} />
                   </button>
                 </div>
@@ -1311,13 +2049,57 @@ export default function ProxyGatewayPage() {
                       <option value="block">触发熔断拦截返回 429 (block)</option>
                     </select>
                   </label>
+                  <label className="gw-field" style={{ gridColumn: '1 / -1' }}>
+                    <span>
+                      允许的模型白名单（可选，逗号分隔，支持 * 通配符，如 deepseek-*, qwen-*；留空 = 不限制）
+                    </span>
+                    <input
+                      placeholder="留空不限；例如 deepseek-chat, deepseek-reasoner, qwen-*"
+                      value={vkAllowedModels}
+                      onChange={(e) => setVkAllowedModels(e.target.value)}
+                    />
+                  </label>
                 </div>
+                {channels.length > 0 && (
+                  <div style={{ marginTop: 12 }}>
+                    <div className="muted" style={{ fontSize: 12, marginBottom: 6 }}>
+                      允许访问的渠道白名单（不勾选 = 允许全部渠道）：
+                    </div>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                      {channels.map((c) => {
+                        const checked = vkAllowedChannels.includes(c.id)
+                        return (
+                          <label key={c.id} className="btn-chip" style={{ cursor: 'pointer' }}>
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) => {
+                                if (e.target.checked) {
+                                  setVkAllowedChannels([...vkAllowedChannels, c.id])
+                                } else {
+                                  setVkAllowedChannels(vkAllowedChannels.filter((x) => x !== c.id))
+                                }
+                              }}
+                            />
+                            <span>{c.name}</span>
+                          </label>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )}
                 <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 14 }}>
-                  <button className="btn-ghost" onClick={() => setShowKeyForm(false)}>
+                  <button
+                    className="btn-ghost"
+                    onClick={() => {
+                      setShowKeyForm(false)
+                      setVkEditId(null)
+                    }}
+                  >
                     取消
                   </button>
-                  <button className="btn-primary" onClick={handleCreateVKey}>
-                    立即签发
+                  <button className="btn-primary" onClick={handleSaveVKey}>
+                    {vkEditId ? '保存修改' : '立即签发'}
                   </button>
                 </div>
               </div>
@@ -1343,6 +2125,19 @@ export default function ProxyGatewayPage() {
                         {vk.project && (
                           <span className="gw-key-badge hosted">项目: {vk.project}</span>
                         )}
+                        {vk.allowed_models && vk.allowed_models.length > 0 && (
+                          <span className="gw-key-badge warn">
+                            模型白名单: {vk.allowed_models.join(', ')}
+                          </span>
+                        )}
+                        {vk.allowed_channel_ids && vk.allowed_channel_ids.length > 0 && (
+                          <span className="gw-key-badge warn">
+                            限渠道:{' '}
+                            {vk.allowed_channel_ids
+                              .map((id) => channelNameById.get(id)?.name ?? `#${id}`)
+                              .join(', ')}
+                          </span>
+                        )}
                       </div>
                       <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
                         RPM: {vk.rpm_limit ?? '不限'} · 日预算:{' '}
@@ -1353,6 +2148,10 @@ export default function ProxyGatewayPage() {
                       </div>
                     </div>
                     <div className="gw-item-actions">
+                      <button className="btn-ghost" onClick={() => openEditVKey(vk)} title="编辑限流与预算策略">
+                        <Pencil size={13} />
+                        <span>编辑</span>
+                      </button>
                       <button className="btn-ghost" onClick={() => handleToggleVKey(vk)}>
                         {vk.enabled ? '禁用' : '启用'}
                       </button>
