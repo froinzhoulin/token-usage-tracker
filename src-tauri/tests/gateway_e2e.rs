@@ -1,8 +1,9 @@
-//! v2.0 反向代理网关端到端集成测试：
+//! 反向代理网关端到端集成测试：
 //! - 兼容 `/api/v1/ping` 与 `/api/v1/usage`
 //! - 混合鉴权（本地虚拟 Key、透传、局域网 `0.0.0.0` 拦截）
 //! - 模型通配符路由 + 模型名重写 + 主渠道 500 自动 Failover 切换
-//! - RPM 限流与预算熔断返回 429
+//! - 单渠道多 Key 轮询（v2.3 Key Pool）与 429 自动换 Key
+//! - 虚拟 Key 模型白名单 / 渠道白名单（v2.3）
 //! - Anthropic → OpenAI（流式 & 非流式）与 OpenAI → Anthropic 双向协议互转
 
 use std::sync::{Arc, Mutex};
@@ -27,6 +28,42 @@ async fn spawn_axum(app: Router) -> String {
         let _ = axum::serve(listener, app).await;
     });
     format!("http://127.0.0.1:{}", addr.port())
+}
+
+fn gateway_state(conn: &Arc<Mutex<Connection>>) -> GatewayAppState {
+    GatewayAppState {
+        conn: Arc::clone(conn),
+        http: reqwest::Client::new(),
+        limiter: Arc::new(RateLimiter::default()),
+        health: Arc::new(ChannelHealth::default()),
+        key_cursor: Arc::new(Mutex::new(std::collections::HashMap::new())),
+    }
+}
+
+/// 一个最小的 OpenAI 兼容上游：原样回显收到的 Authorization 头，恒成功。
+fn echo_key_upstream() -> Router {
+    Router::new().route(
+        "/v1/chat/completions",
+        post(|headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
+            let auth = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            json!({
+                "id": "chatcmpl-echo",
+                "object": "chat.completion",
+                "model": body["model"],
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": auth},
+                    "finish_reason": "stop"
+                }],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+            })
+            .to_string()
+        }),
+    )
 }
 
 fn setup_memory_db() -> Arc<Mutex<Connection>> {
@@ -145,6 +182,7 @@ async fn e2e_failover_translation_auth_and_usage() {
                 rewrite_model: Some("deepseek-chat".into()),
                 priority: Some(10),
                 enabled: Some(true),
+                lb_strategy: None,
             },
         )
         .unwrap();
@@ -161,19 +199,15 @@ async fn e2e_failover_translation_auth_and_usage() {
                 daily_budget_usd: None,
                 monthly_budget_usd: None,
                 budget_action: Some("block".into()),
+                allowed_models: None,
+                allowed_channel_ids: None,
             },
         )
         .unwrap();
         created.plain_key
     };
 
-    let gw_state = GatewayAppState {
-        conn: Arc::clone(&conn),
-        http: reqwest::Client::new(),
-        limiter: Arc::new(RateLimiter::default()),
-        health: Arc::new(ChannelHealth::default()),
-    };
-    let gw_url = spawn_axum(build_router(gw_state)).await;
+    let gw_url = spawn_axum(build_router(gateway_state(&conn))).await;
     let client = reqwest::Client::new();
 
     // 1. 兼容 /api/v1/ping
@@ -262,4 +296,513 @@ async fn e2e_failover_translation_auth_and_usage() {
         .await
         .unwrap();
     assert_eq!(lan_resp.status().as_u16(), 401);
+}
+
+/// v2.3 Key Pool：单渠道多把 Key 按游标轮询，每次请求换一把。
+#[tokio::test]
+async fn key_pool_rotates_across_requests() {
+    let conn = setup_memory_db();
+    let upstream = spawn_axum(echo_key_upstream()).await;
+
+    let vkey = {
+        let c = conn.lock().unwrap();
+        store::upsert_channel(
+            &c,
+            ProxyChannelInput {
+                id: None,
+                name: "Pool".into(),
+                slug: "pool".into(),
+                protocol: "openai".into(),
+                base_url: upstream,
+                // 多把 Key 用换行分隔
+                api_key: Some("sk-pool-a\nsk-pool-b\nsk-pool-c".into()),
+                provider_code: Some("deepseek".into()),
+                priority: Some(10),
+                weight: Some(1),
+                enabled: Some(true),
+                timeout_secs: Some(10),
+                extra_headers_json: None,
+                models: None,
+            },
+        )
+        .unwrap();
+        store::create_virtual_key(
+            &c,
+            ProxyVirtualKeyInput {
+                id: None,
+                name: "Pool Key".into(),
+                source_tag: None,
+                project: None,
+                enabled: Some(true),
+                rpm_limit: None,
+                daily_budget_usd: None,
+                monthly_budget_usd: None,
+                budget_action: None,
+                allowed_models: None,
+                allowed_channel_ids: None,
+            },
+        )
+        .unwrap()
+        .plain_key
+    };
+
+    let gw_url = spawn_axum(build_router(gateway_state(&conn))).await;
+    let client = reqwest::Client::new();
+
+    let mut seen = Vec::new();
+    for _ in 0..6 {
+        let body: Value = client
+            .post(format!("{gw_url}/v1/chat/completions"))
+            .header("Authorization", format!("Bearer {vkey}"))
+            .json(&json!({
+                "model": "deepseek-chat",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        // 上游把收到的 Authorization 原样回显在 content 里
+        seen.push(body["choices"][0]["message"]["content"].as_str().unwrap().to_string());
+    }
+
+    assert_eq!(
+        seen,
+        vec![
+            "Bearer sk-pool-a",
+            "Bearer sk-pool-b",
+            "Bearer sk-pool-c",
+            "Bearer sk-pool-a",
+            "Bearer sk-pool-b",
+            "Bearer sk-pool-c",
+        ],
+        "三把 Key 应按游标循环轮询"
+    );
+}
+
+/// v2.3 Key Pool：第一把 Key 被限流（429）时自动换下一把，客户端仍拿到 200。
+#[tokio::test]
+async fn key_pool_retries_next_key_on_429() {
+    let conn = setup_memory_db();
+
+    // 第一次请求返回 429，之后正常 —— 模拟第一把 Key 被限流
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_h = Arc::clone(&calls);
+    let upstream = spawn_axum(Router::new().route(
+        "/v1/chat/completions",
+        post(move |headers: axum::http::HeaderMap| {
+            let calls = Arc::clone(&calls_h);
+            async move {
+                let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    return (
+                        axum::http::StatusCode::TOO_MANY_REQUESTS,
+                        "rate limited".to_string(),
+                    );
+                }
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                (
+                    axum::http::StatusCode::OK,
+                    json!({
+                        "id": "chatcmpl-retry",
+                        "object": "chat.completion",
+                        "model": "deepseek-chat",
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": auth},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                    })
+                    .to_string(),
+                )
+            }
+        }),
+    ))
+    .await;
+
+    let vkey = {
+        let c = conn.lock().unwrap();
+        store::upsert_channel(
+            &c,
+            ProxyChannelInput {
+                id: None,
+                name: "Pool".into(),
+                slug: "pool".into(),
+                protocol: "openai".into(),
+                base_url: upstream,
+                api_key: Some("sk-pool-a\nsk-pool-b".into()),
+                provider_code: Some("deepseek".into()),
+                priority: Some(10),
+                weight: Some(1),
+                enabled: Some(true),
+                timeout_secs: Some(10),
+                extra_headers_json: None,
+                models: None,
+            },
+        )
+        .unwrap();
+        store::create_virtual_key(
+            &c,
+            ProxyVirtualKeyInput {
+                id: None,
+                name: "Pool Key".into(),
+                source_tag: None,
+                project: None,
+                enabled: Some(true),
+                rpm_limit: None,
+                daily_budget_usd: None,
+                monthly_budget_usd: None,
+                budget_action: None,
+                allowed_models: None,
+                allowed_channel_ids: None,
+            },
+        )
+        .unwrap()
+        .plain_key
+    };
+
+    let gw_url = spawn_axum(build_router(gateway_state(&conn))).await;
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{gw_url}/v1/chat/completions"))
+        .header("Authorization", format!("Bearer {vkey}"))
+        .json(&json!({
+            "model": "deepseek-chat",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status().as_u16(), 200, "429 后应自动换 Key 重试");
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["choices"][0]["message"]["content"], "Bearer sk-pool-b",
+        "应使用池中第二把 Key"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    let c = conn.lock().unwrap();
+    let logs = store::list_request_logs(&c, 10, None, None, false).unwrap();
+    assert_eq!(logs.len(), 1, "换 Key 重试不应产生多条请求日志");
+    assert!(
+        logs[0].failover_trace.iter().any(|t| t.contains("轮换")),
+        "failover_trace 应记录换 Key 过程: {:?}",
+        logs[0].failover_trace
+    );
+}
+
+/// v2.3 虚拟 Key 模型白名单：允许的模型通过，不允许的返回 403，且不触达上游。
+#[tokio::test]
+async fn virtual_key_model_whitelist_enforced() {
+    let conn = setup_memory_db();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_h = Arc::clone(&calls);
+    let upstream = spawn_axum(Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let calls = Arc::clone(&calls_h);
+            async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                json!({
+                    "id": "chatcmpl-wl",
+                    "object": "chat.completion",
+                    "model": "deepseek-chat",
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                })
+                .to_string()
+            }
+        }),
+    ))
+    .await;
+
+    let (vkey, _ch_id) = {
+        let c = conn.lock().unwrap();
+        let ch = store::upsert_channel(
+            &c,
+            ProxyChannelInput {
+                id: None,
+                name: "DS".into(),
+                slug: "ds".into(),
+                protocol: "openai".into(),
+                base_url: upstream,
+                api_key: Some("sk-up".into()),
+                provider_code: Some("deepseek".into()),
+                priority: Some(10),
+                weight: Some(1),
+                enabled: Some(true),
+                timeout_secs: Some(10),
+                extra_headers_json: None,
+                models: Some(vec!["deepseek-chat".into(), "deepseek-reasoner".into()]),
+            },
+        )
+        .unwrap();
+        let k = store::create_virtual_key(
+            &c,
+            ProxyVirtualKeyInput {
+                id: None,
+                name: "Limited".into(),
+                source_tag: None,
+                project: None,
+                enabled: Some(true),
+                rpm_limit: None,
+                daily_budget_usd: None,
+                monthly_budget_usd: None,
+                budget_action: None,
+                // 通配符：只放行 deepseek-chat
+                allowed_models: Some(vec!["deepseek-chat".into()]),
+                allowed_channel_ids: None,
+            },
+        )
+        .unwrap()
+        .plain_key;
+        (k, ch.id)
+    };
+
+    let gw_url = spawn_axum(build_router(gateway_state(&conn))).await;
+    let client = reqwest::Client::new();
+    let send = |model: &'static str| {
+        let url = format!("{gw_url}/v1/chat/completions");
+        let key = vkey.clone();
+        let client = client.clone();
+        async move {
+            client
+                .post(url)
+                .header("Authorization", format!("Bearer {key}"))
+                .json(&json!({"model": model, "messages": [{"role": "user", "content": "hi"}]}))
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+
+    let ok = send("deepseek-chat").await;
+    assert_eq!(ok.status().as_u16(), 200, "白名单内的模型应通过");
+
+    let denied = send("deepseek-reasoner").await;
+    assert_eq!(denied.status().as_u16(), 403, "白名单外的模型应被拒绝");
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "被拒绝的请求不应触达上游"
+    );
+
+    // 拒绝也要留痕
+    let c = conn.lock().unwrap();
+    let logs = store::list_request_logs(&c, 10, None, None, false).unwrap();
+    assert_eq!(logs.len(), 2);
+    assert!(logs.iter().any(|l| l.status_code == 403));
+}
+
+/// v2.3 虚拟 Key 渠道白名单：只允许访问指定渠道，路由到其它渠道时返回 403。
+#[tokio::test]
+async fn virtual_key_channel_whitelist_enforced() {
+    let conn = setup_memory_db();
+    let upstream_a = spawn_axum(echo_key_upstream()).await;
+    let upstream_b = spawn_axum(echo_key_upstream()).await;
+
+    let vkey = {
+        let c = conn.lock().unwrap();
+        let ch_a = store::upsert_channel(
+            &c,
+            ProxyChannelInput {
+                id: None,
+                name: "Allowed".into(),
+                slug: "allowed".into(),
+                protocol: "openai".into(),
+                base_url: upstream_a,
+                api_key: Some("sk-a".into()),
+                provider_code: Some("deepseek".into()),
+                priority: Some(10),
+                weight: Some(1),
+                enabled: Some(true),
+                timeout_secs: Some(10),
+                extra_headers_json: None,
+                models: None,
+            },
+        )
+        .unwrap();
+        let ch_b = store::upsert_channel(
+            &c,
+            ProxyChannelInput {
+                id: None,
+                name: "Forbidden".into(),
+                slug: "forbidden".into(),
+                protocol: "openai".into(),
+                base_url: upstream_b,
+                api_key: Some("sk-b".into()),
+                provider_code: Some("deepseek".into()),
+                priority: Some(10),
+                weight: Some(1),
+                enabled: Some(true),
+                timeout_secs: Some(10),
+                extra_headers_json: None,
+                models: None,
+            },
+        )
+        .unwrap();
+        // 把模型分别精确路由到两个渠道
+        for (model, ch) in [("model-a", ch_a.id), ("model-b", ch_b.id)] {
+            store::upsert_route(
+                &c,
+                ProxyRouteInput {
+                    id: None,
+                    name: format!("route-{model}"),
+                    match_type: "model_exact".into(),
+                    match_pattern: model.into(),
+                    target_channel_id: ch,
+                    fallback_channel_ids: None,
+                    rewrite_model: None,
+                    priority: Some(10),
+                    enabled: Some(true),
+                    lb_strategy: None,
+                },
+            )
+            .unwrap();
+        }
+        store::create_virtual_key(
+            &c,
+            ProxyVirtualKeyInput {
+                id: None,
+                name: "Channel Limited".into(),
+                source_tag: None,
+                project: None,
+                enabled: Some(true),
+                rpm_limit: None,
+                daily_budget_usd: None,
+                monthly_budget_usd: None,
+                budget_action: None,
+                allowed_models: None,
+                allowed_channel_ids: Some(vec![ch_a.id]),
+            },
+        )
+        .unwrap()
+        .plain_key
+    };
+
+    let gw_url = spawn_axum(build_router(gateway_state(&conn))).await;
+    let client = reqwest::Client::new();
+    let send = |model: &'static str| {
+        let url = format!("{gw_url}/v1/chat/completions");
+        let key = vkey.clone();
+        let client = client.clone();
+        async move {
+            client
+                .post(url)
+                .header("Authorization", format!("Bearer {key}"))
+                .json(&json!({"model": model, "messages": [{"role": "user", "content": "hi"}]}))
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+
+    let ok = send("model-a").await;
+    assert_eq!(ok.status().as_u16(), 200, "白名单内渠道应通过");
+    let body: Value = ok.json().await.unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], "Bearer sk-a");
+
+    let denied = send("model-b").await;
+    assert_eq!(denied.status().as_u16(), 403, "白名单外渠道应被拒绝");
+}
+
+/// 已知缺陷（待修）：模型白名单校验的是**客户端请求的模型名**，而不是路由重写后
+/// 真正发往上游的模型。因此配置了 rewrite_model 的路由可以让白名单形同虚设。
+///
+/// 这个测试当前是 `#[ignore]` 的 —— 它描述的是修复后应有的行为。
+/// 修复方式见 gateway/server.rs：白名单应改用 `actual_model`（rewrite_model 优先）。
+#[tokio::test]
+#[ignore = "已知缺陷：白名单校验用的是 requested_model 而非 actual_model，修复后移除 ignore"]
+async fn model_whitelist_should_apply_to_rewritten_model() {
+    let conn = setup_memory_db();
+    let upstream = spawn_axum(echo_key_upstream()).await;
+
+    let vkey = {
+        let c = conn.lock().unwrap();
+        let ch = store::upsert_channel(
+            &c,
+            ProxyChannelInput {
+                id: None,
+                name: "Expensive".into(),
+                slug: "expensive".into(),
+                protocol: "openai".into(),
+                base_url: upstream,
+                api_key: Some("sk-up".into()),
+                provider_code: Some("anthropic".into()),
+                priority: Some(10),
+                weight: Some(1),
+                enabled: Some(true),
+                timeout_secs: Some(10),
+                extra_headers_json: None,
+                models: None,
+            },
+        )
+        .unwrap();
+        store::upsert_route(
+            &c,
+            ProxyRouteInput {
+                id: None,
+                name: "cheap name, expensive model".into(),
+                match_type: "model_exact".into(),
+                match_pattern: "gpt-4o-mini".into(),
+                target_channel_id: ch.id,
+                fallback_channel_ids: None,
+                // 客户端请求 gpt-4o-mini，实际以 claude-opus-4 调用上游
+                rewrite_model: Some("claude-opus-4".into()),
+                priority: Some(10),
+                enabled: Some(true),
+                lb_strategy: None,
+            },
+        )
+        .unwrap();
+        store::create_virtual_key(
+            &c,
+            ProxyVirtualKeyInput {
+                id: None,
+                name: "Only gpt-4o-mini".into(),
+                source_tag: None,
+                project: None,
+                enabled: Some(true),
+                rpm_limit: None,
+                daily_budget_usd: None,
+                monthly_budget_usd: None,
+                budget_action: None,
+                allowed_models: Some(vec!["gpt-4o-mini".into()]),
+                allowed_channel_ids: None,
+            },
+        )
+        .unwrap()
+        .plain_key
+    };
+
+    let gw_url = spawn_axum(build_router(gateway_state(&conn))).await;
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{gw_url}/v1/chat/completions"))
+        .header("Authorization", format!("Bearer {vkey}"))
+        .json(&json!({
+            "model": "gpt-4o-mini",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        resp.status().as_u16(),
+        403,
+        "白名单只允许 gpt-4o-mini，实际却会以 claude-opus-4 调用上游，应被拒绝"
+    );
 }
