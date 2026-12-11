@@ -609,7 +609,9 @@ export const importCsv = (
   mapping: ColumnMapping,
   file_name: string,
 ): Promise<ImportResult> =>
-  call('import_csv', { path, mapping, file_name }, () => ({
+  // Tauri 命令默认按 camelCase 取参(见 tauri-macros ArgumentCase::Camel),
+  // 后端形参 file_name 对应的 key 是 fileName, 传 snake_case 会报 missing required key。
+  call('import_csv', { path, mapping, fileName: file_name }, () => ({
     total_rows: 0,
     ok_rows: 0,
     failed_rows: 0,
@@ -635,10 +637,10 @@ export const writeBinaryFile = (path: string, bytes: number[]): Promise<void> =>
   call('write_binary_file', { path, bytes }, () => undefined)
 
 export const backupDb = (dest: string): Promise<void> =>
-  call('backup_db', { dest_path: dest }, () => undefined)
+  call('backup_db', { destPath: dest }, () => undefined)
 
 export const restoreDb = (src: string): Promise<number> =>
-  call('restore_db', { src_path: src }, () => 0)
+  call('restore_db', { srcPath: src }, () => 0)
 
 // ---------------- 文件对话框封装 ----------------
 

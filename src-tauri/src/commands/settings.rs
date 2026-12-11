@@ -232,41 +232,29 @@ pub async fn check_app_update(repo: String) -> Result<UpdateCheckResult, String>
     })
 }
 
-/// 备份: 将当前数据库复制到 dest_path(由前端 dialog.save 给定)。
+/// 备份: 把当前数据库完整写到 dest_path（由前端 dialog.save 给定）。
+/// 走 SQLite 在线备份 API 以包含 WAL 中尚未 checkpoint 的事务。
 #[tauri::command]
 pub fn backup_db(db: State<'_, Db>, dest_path: String) -> Result<(), String> {
-    // 直接复制 db 文件(未启用 WAL 单独文件更简单; WAL 模式下主文件已含全部提交数据)
-    let src = db.path.clone();
-    std::fs::copy(&src, &dest_path)
-        .map_err(|e| format!("备份失败: {e}"))?;
-    Ok(())
+    let dest = std::path::Path::new(dest_path.trim());
+    if dest.as_os_str().is_empty() {
+        return Err("备份路径为空".to_string());
+    }
+    let conn = db.lock().map_err(|e| e.to_string())?;
+    crate::db::backup_to(&conn, dest)
 }
 
-/// 恢复: 校验源文件后覆盖当前库。Rust 端执行, 返回受影响行数提示前端刷新。
+/// 恢复: 校验备份文件后整库写回当前连接，返回恢复后的记录数。
 #[tauri::command]
 pub fn restore_db(db: State<'_, Db>, src_path: String) -> Result<i64, String> {
-    // 校验: 打开的必须是有效的 SQLite 且含 usage_record
-    {
-        let probe = rusqlite::Connection::open(&src_path).map_err(|e| format!("备份文件无法打开: {e}"))?;
-        let has: i64 = probe
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='usage_record'",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|e| format!("备份文件不是有效的 Token Tracker 数据库: {e}"))?;
-        if has == 0 {
-            return Err("备份文件中不存在 usage_record 表".to_string());
-        }
+    let src = std::path::Path::new(src_path.trim());
+    if src.as_os_str().is_empty() {
+        return Err("备份路径为空".to_string());
     }
-    let src = db.path.clone();
-    std::fs::copy(&src_path, &src).map_err(|e| format!("恢复失败: {e}"))?;
-    // 记录总数
-    let conn = db.lock().map_err(|e| e.to_string())?;
-    let n: i64 = conn
-        .query_row("SELECT COUNT(*) FROM usage_record", [], |r| r.get(0))
-        .map_err(|e| e.to_string())?;
-    Ok(n)
+    let mut conn = db.lock().map_err(|e| e.to_string())?;
+    crate::db::restore_into(&mut conn, src)?;
+    conn.query_row("SELECT COUNT(*) FROM usage_record", [], |r| r.get(0))
+        .map_err(|e| e.to_string())
 }
 
 fn read_setting(conn: &rusqlite::Connection, key: &str) -> rusqlite::Result<Option<String>> {

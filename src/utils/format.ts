@@ -11,6 +11,23 @@ export function fmtTokens(n: number | null | undefined): string {
   return n.toLocaleString('en-US')
 }
 
+/**
+ * 转义要拼进 HTML 字符串的文本。
+ *
+ * ECharts 的 series tooltip 会把 formatter 返回值直接赋给 innerHTML（不转义），
+ * 而项目名 / 模型名 / 厂商名来自 CSV 导入与上游 API，属于不可信输入。
+ * 任何拼进 tooltip 的动态文本都必须先过这里。
+ */
+export function escapeHtml(s: string | null | undefined): string {
+  if (s === null || s === undefined) return ''
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
 /** USD → 展示币种 */
 export function displayCost(usd: number | null | undefined, cc: CurrencyContext): string {
   if (usd === null || usd === undefined) return '-'

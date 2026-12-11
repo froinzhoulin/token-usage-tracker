@@ -6,6 +6,7 @@ import { glassTooltip } from '../utils/chartTheme'
 import {
   costNumber,
   displayCost,
+  escapeHtml,
   fmtCostNumber,
   fmtTokens,
   sourceLabel,
@@ -93,9 +94,9 @@ export function TokenFlowSankey({
           if (item.dataType === 'edge' && item.data) {
             const s = nodeMeta.get(item.data.source ?? '')?.label ?? item.data.source
             const t = nodeMeta.get(item.data.target ?? '')?.label ?? item.data.target
-            return `<strong>${s} → ${t}</strong><br/>${fmt(item.data.value ?? 0)}`
+            return `<strong>${escapeHtml(s)} → ${escapeHtml(t)}</strong><br/>${fmt(item.data.value ?? 0)}`
           }
-          return `<strong>${item.data?.displayName ?? ''}</strong><br/>${fmt(item.value ?? 0)}`
+          return `<strong>${escapeHtml(item.data?.displayName ?? '')}</strong><br/>${fmt(item.value ?? 0)}`
         },
       },
       series: [
@@ -205,7 +206,7 @@ export function ModelEfficiencyScatter({
           const item = p as { name?: string; value?: number[] }
           const v = item.value ?? [0, 0, 0, 0, 0]
           return [
-            `<strong>${item.name ?? ''}</strong>`,
+            `<strong>${escapeHtml(item.name ?? '')}</strong>`,
             `单次均耗：${fmtTokens(v[0])} Tokens`,
             `单次均价：${fmtCostNumber(v[1], cc)}`,
             `累计费用：${fmtCostNumber(v[2], cc)}（${v[3]} 次）`,

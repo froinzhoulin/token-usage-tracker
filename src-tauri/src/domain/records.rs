@@ -74,6 +74,36 @@ pub fn total_or(prompt: Option<i64>, completion: Option<i64>) -> Option<i64> {
     }
 }
 
+/// 校验 token 数与金额：不允许负数，不允许 NaN / Inf。
+/// 返回首个非法字段的说明；全部合法返回 None。
+pub fn validate_numbers(
+    prompt: Option<i64>,
+    completion: Option<i64>,
+    cached: Option<i64>,
+    cost_usd: Option<f64>,
+) -> Option<String> {
+    for (name, v) in [
+        ("输入 tokens", prompt),
+        ("输出 tokens", completion),
+        ("缓存 tokens", cached),
+    ] {
+        if let Some(n) = v {
+            if n < 0 {
+                return Some(format!("{name}不能为负数（当前 {n}）"));
+            }
+        }
+    }
+    if let Some(c) = cost_usd {
+        if !c.is_finite() {
+            return Some("金额必须是有限数值".to_string());
+        }
+        if c < 0.0 {
+            return Some(format!("金额不能为负数（当前 {c}）"));
+        }
+    }
+    None
+}
+
 /// 将任意常见格式的时间统一为固定宽度 UTC ISO8601:
 /// `2026-09-08T02:50:09.000Z` (毫秒 3 位 + Z)。
 /// 这样字符串比较 == 时间比较; 兼容 'YYYY-MM-DD HH:MM:SS'(视为UTC) / 带T / 带Z / 小数位数不一。
