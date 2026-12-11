@@ -2,6 +2,9 @@
 node_modules/
 dist/
 *.local
+.env
+.env.*
+!.env.example
 
 # Rust / Tauri build artifacts
 src-tauri/target/
@@ -17,6 +20,10 @@ docs/
 # Tool-local state (WorkBuddy 工作区记忆等, 不入库)
 .workbuddy/
 
+# Logs
+*.log
+
 # OS / editor junk
 .DS_Store
 Thumbs.db
+Desktop.ini
