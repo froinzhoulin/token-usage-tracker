@@ -40,11 +40,29 @@ pub struct ExtractedUsage {
     pub prompt_tokens: Option<i64>,
     pub completion_tokens: Option<i64>,
     pub cached_tokens: Option<i64>,
+    /// 往上游缓存里新写入的 Token（只有 Anthropic 等会报；不报时为 `None`）。
+    /// 仅供会话亲和判断「缓存值不值得留」，不参与计费。
+    pub cache_write_tokens: Option<i64>,
 }
 
 impl ExtractedUsage {
     pub fn has_tokens(&self) -> bool {
         self.prompt_tokens.is_some() || self.completion_tokens.is_some()
+    }
+
+    /// 这次回答读了多少缓存、写了多少缓存。
+    ///
+    /// 不报写入量的上游（OpenAI 的自动前缀缓存、Gemini）首轮什么都不读：那时它
+    /// 缓存里留着的就是这次发过去的整段提示，按「写入了这么多」算 —— 下一轮留在
+    /// 原地才读得到，换渠道等于白建一遍。
+    pub fn cache_touched(&self) -> (i64, i64) {
+        let read = self.cached_tokens.unwrap_or(0);
+        let write = self.cache_write_tokens.unwrap_or(0);
+        if read == 0 && write == 0 {
+            (0, self.prompt_tokens.unwrap_or(0))
+        } else {
+            (read, write)
+        }
     }
 
     /// 合并流式多个事件中的增量用量（例如 Anthropic 的 message_start 与 message_delta）
@@ -63,6 +81,9 @@ impl ExtractedUsage {
         }
         if other.cached_tokens.is_some() {
             self.cached_tokens = other.cached_tokens;
+        }
+        if other.cache_write_tokens.is_some() {
+            self.cache_write_tokens = other.cache_write_tokens;
         }
     }
 }

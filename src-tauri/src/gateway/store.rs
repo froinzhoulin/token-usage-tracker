@@ -929,6 +929,10 @@ pub struct ProxyRequestLog {
     pub cost_usd: Option<f64>,
     pub error_message: Option<String>,
     pub failover_trace: Vec<String>,
+    /// 选路来源的代码：`rule` / `group` / `prefix` / `builtin` / `auto` / `default` / `rejected`
+    pub route_code: Option<String>,
+    /// 选路原因：怎么路由的、亲和有没有命中、实际由谁回答
+    pub route_reason: Option<String>,
     pub req_body: Option<String>,
     pub resp_body: Option<String>,
 }
@@ -956,6 +960,8 @@ pub struct NewProxyLog {
     pub cost_usd: Option<f64>,
     pub error_message: Option<String>,
     pub failover_trace: Vec<String>,
+    pub route_code: Option<String>,
+    pub route_reason: Option<String>,
     pub req_body: Option<String>,
     pub resp_body: Option<String>,
 }
@@ -1002,9 +1008,10 @@ pub fn insert_request_log(conn: &Connection, entry: &NewProxyLog) -> Result<i64,
             channel_id, channel_name, requested_model, actual_model,
             status_code, is_stream, ttft_ms, total_ms,
             prompt_tokens, completion_tokens, cached_tokens, cost_usd,
-            error_message, failover_trace_json, req_body, resp_body
+            error_message, failover_trace_json, req_body, resp_body,
+            route_code, route_reason
          ) VALUES(
-            ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23
+            ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25
          )",
         params![
             entry.request_id,
@@ -1029,7 +1036,9 @@ pub fn insert_request_log(conn: &Connection, entry: &NewProxyLog) -> Result<i64,
             entry.error_message,
             trace_json,
             req_b,
-            resp_b
+            resp_b,
+            entry.route_code,
+            entry.route_reason
         ],
     )
     .map_err(|e| e.to_string())?;
@@ -1082,7 +1091,8 @@ pub fn list_request_logs(
                 channel_id, channel_name, requested_model, actual_model,
                 status_code, is_stream, ttft_ms, total_ms,
                 prompt_tokens, completion_tokens, cached_tokens, cost_usd,
-                error_message, failover_trace_json, req_body, resp_body
+                error_message, failover_trace_json, req_body, resp_body,
+                route_code, route_reason
          FROM proxy_request_log
          WHERE 1=1",
     );
@@ -1130,6 +1140,8 @@ pub fn list_request_logs(
                 failover_trace,
                 req_body: if include_bodies { r.get(22)? } else { None },
                 resp_body: if include_bodies { r.get(23)? } else { None },
+                route_code: r.get(24)?,
+                route_reason: r.get(25)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -1150,7 +1162,8 @@ pub fn get_request_log_detail(
                 channel_id, channel_name, requested_model, actual_model,
                 status_code, is_stream, ttft_ms, total_ms,
                 prompt_tokens, completion_tokens, cached_tokens, cost_usd,
-                error_message, failover_trace_json, req_body, resp_body
+                error_message, failover_trace_json, req_body, resp_body,
+                route_code, route_reason
          FROM proxy_request_log
          WHERE id = ?1",
         params![id],
@@ -1184,6 +1197,8 @@ pub fn get_request_log_detail(
                 failover_trace,
                 req_body: r.get(22)?,
                 resp_body: r.get(23)?,
+                route_code: r.get(24)?,
+                route_reason: r.get(25)?,
             })
         },
     )
@@ -1299,4 +1314,236 @@ pub fn channel_health_stats(conn: &Connection, hours: i64) -> Result<Vec<Channel
         out.push(item.map_err(|e| e.to_string())?);
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// 路由组 (proxy_group / proxy_group_member)
+// ---------------------------------------------------------------------------
+//
+// 一个路由组是若干「渠道 + 模型」的有序集合。Agent 请求 `group/<slug>`，
+// 网关按 position 顺序尝试成员：第一个是主模型，其余是备用链。
+// 组名带 `group/` 前缀，因此永远不会和真实模型名撞车。
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupMember {
+    pub id: i64,
+    pub group_id: i64,
+    pub channel_id: i64,
+    pub channel_name: String,
+    pub model: String,
+    pub position: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProxyGroup {
+    pub id: i64,
+    pub name: String,
+    pub slug: String,
+    pub description: Option<String>,
+    pub enabled: bool,
+    pub members: Vec<GroupMember>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GroupMemberInput {
+    pub channel_id: i64,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProxyGroupInput {
+    pub id: Option<i64>,
+    pub name: String,
+    pub slug: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub members: Vec<GroupMemberInput>,
+}
+
+/// 组 slug 的规则与渠道一致。
+fn normalize_group_slug(slug: &str) -> Result<String, String> {
+    let s = slug.trim().trim_matches('/').to_ascii_lowercase();
+    if s.is_empty() {
+        return Err("路由组 slug 不能为空".into());
+    }
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("路由组 slug 仅允许字母、数字、连字符和下划线".into());
+    }
+    Ok(s)
+}
+
+fn load_group_members(conn: &Connection, group_id: i64) -> Result<Vec<GroupMember>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.id, m.group_id, m.channel_id, c.name, m.model, m.position
+             FROM proxy_group_member m
+             JOIN proxy_channel c ON c.id = m.channel_id
+             WHERE m.group_id = ?1
+             ORDER BY m.position ASC, m.id ASC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![group_id], |r| {
+            Ok(GroupMember {
+                id: r.get(0)?,
+                group_id: r.get(1)?,
+                channel_id: r.get(2)?,
+                channel_name: r.get(3)?,
+                model: r.get(4)?,
+                position: r.get(5)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item.map_err(|e| e.to_string())?);
+    }
+    Ok(out)
+}
+
+pub fn list_groups(conn: &Connection) -> Result<Vec<ProxyGroup>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, name, slug, description, enabled, created_at, updated_at
+             FROM proxy_group ORDER BY id ASC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, i64>(4)? != 0,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for item in rows {
+        let (id, name, slug, description, enabled, created_at, updated_at) =
+            item.map_err(|e| e.to_string())?;
+        out.push(ProxyGroup {
+            id,
+            name,
+            slug,
+            description,
+            enabled,
+            members: load_group_members(conn, id)?,
+            created_at,
+            updated_at,
+        });
+    }
+    Ok(out)
+}
+
+pub fn get_group(conn: &Connection, id: i64) -> Result<Option<ProxyGroup>, String> {
+    Ok(list_groups(conn)?.into_iter().find(|g| g.id == id))
+}
+
+/// 整体保存一个组（成员列表随组一起提交，避免前端维护中间态）。
+pub fn upsert_group(conn: &Connection, input: ProxyGroupInput) -> Result<ProxyGroup, String> {
+    let name = input.name.trim().to_string();
+    if name.is_empty() {
+        return Err("路由组名称不能为空".into());
+    }
+    let slug = normalize_group_slug(&input.slug)?;
+    let description = input
+        .description
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let enabled = if input.enabled.unwrap_or(true) { 1 } else { 0 };
+
+    // 成员校验放在事务外做，避免带着半成品进事务
+    let mut members: Vec<(i64, String)> = Vec::new();
+    for m in &input.members {
+        let model = m.model.trim().to_string();
+        if model.is_empty() {
+            return Err("路由组成员必须指定模型".into());
+        }
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM proxy_channel WHERE id = ?1)",
+                params![m.channel_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !exists {
+            return Err(format!("渠道 #{} 不存在", m.channel_id));
+        }
+        // 同一渠道 + 同一模型只保留一次
+        if !members.iter().any(|(c, mo)| *c == m.channel_id && *mo == model) {
+            members.push((m.channel_id, model));
+        }
+    }
+    if members.is_empty() {
+        return Err("路由组至少需要一个成员".into());
+    }
+
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let id = match input.id {
+        Some(id) => {
+            tx.execute(
+                "UPDATE proxy_group
+                 SET name=?1, slug=?2, description=?3, enabled=?4, updated_at=datetime('now')
+                 WHERE id=?5",
+                params![name, slug, description, enabled, id],
+            )
+            .map_err(|e| format!("更新路由组失败（检查 slug 是否重复）: {e}"))?;
+            tx.execute("DELETE FROM proxy_group_member WHERE group_id = ?1", params![id])
+                .map_err(|e| e.to_string())?;
+            id
+        }
+        None => {
+            tx.execute(
+                "INSERT INTO proxy_group(name, slug, description, enabled)
+                 VALUES(?1, ?2, ?3, ?4)",
+                params![name, slug, description, enabled],
+            )
+            .map_err(|e| format!("创建路由组失败（检查 slug 是否重复）: {e}"))?;
+            tx.last_insert_rowid()
+        }
+    };
+    for (pos, (channel_id, model)) in members.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO proxy_group_member(group_id, channel_id, model, position)
+             VALUES(?1, ?2, ?3, ?4)",
+            params![id, channel_id, model, pos as i64],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+
+    get_group(conn, id)?.ok_or_else(|| "路由组保存后未找到".into())
+}
+
+pub fn delete_group(conn: &Connection, id: i64) -> Result<(), String> {
+    conn.execute("DELETE FROM proxy_group WHERE id = ?1", params![id])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// 按 slug 查已启用的组（路由解析用）。
+pub fn find_enabled_group_by_slug(conn: &Connection, slug: &str) -> Result<Option<ProxyGroup>, String> {
+    let id: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM proxy_group WHERE slug = ?1 AND enabled = 1",
+            params![slug.trim().to_ascii_lowercase()],
+            |r| r.get(0),
+        )
+        .ok();
+    match id {
+        Some(id) => get_group(conn, id),
+        None => Ok(None),
+    }
 }

@@ -1,13 +1,18 @@
 import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react'
 import {
+  Activity,
+  Bot,
   CalendarClock,
   CircleDollarSign,
+  KeyRound,
   Layers,
   LayoutGrid,
   Monitor,
   Moon,
   Network,
   PlugZap,
+  Route,
+  Server,
   ShieldCheck,
   SlidersHorizontal,
   Sun,
@@ -24,6 +29,7 @@ import {
 } from './api/client'
 import TitleBar from './components/TitleBar'
 import type { AnalyticsView } from './pages/Dashboard'
+import type { GatewaySection } from './pages/ProxyGatewayPage'
 import {
   applyTheme,
   getStoredTheme,
@@ -40,15 +46,35 @@ const SettingsPage = lazy(() => import('./pages/Settings'))
 
 type MainTab = 'analytics' | 'gateway' | 'records' | 'collect' | 'settings'
 
-const ANALYTICS_NAV: { key: AnalyticsView; label: string; icon: ReactNode }[] = [
+type NavItem<T extends string> = { key: T; label: string; icon: ReactNode }
+
+/** 数据分析：四个分析视角 */
+const ANALYTICS_NAV: NavItem<AnalyticsView>[] = [
   { key: 'overview', label: '总览仪表盘', icon: <LayoutGrid size={16} strokeWidth={1.9} /> },
   { key: 'cost', label: '成本与效率', icon: <CircleDollarSign size={16} strokeWidth={1.9} /> },
   { key: 'sessions', label: '会话与项目', icon: <Layers size={16} strokeWidth={1.9} /> },
   { key: 'patterns', label: '时间与习惯', icon: <CalendarClock size={16} strokeWidth={1.9} /> },
 ]
 
-const MANAGE_NAV: { key: Exclude<MainTab, 'analytics'>; label: string; icon: ReactNode }[] = [
-  { key: 'gateway', label: '代理网关', icon: <Network size={16} strokeWidth={1.9} /> },
+/** 网关：Agent 接入与模型编排，与数据分析平级 */
+const GATEWAY_NAV: NavItem<GatewaySection>[] = [
+  { key: 'agents', label: 'Agent', icon: <Bot size={16} strokeWidth={1.9} /> },
+  { key: 'overview', label: '网关', icon: <Network size={16} strokeWidth={1.9} /> },
+]
+
+/** 网关 › 模型：供应商 / 路由与路由组 */
+const GATEWAY_MODEL_NAV: NavItem<GatewaySection>[] = [
+  { key: 'channels', label: '供应商', icon: <Server size={16} strokeWidth={1.9} /> },
+  { key: 'routing', label: '路由与路由组', icon: <Route size={16} strokeWidth={1.9} /> },
+]
+
+/** 网关 › 接入：虚拟 Key 与实时流量 */
+const GATEWAY_OPS_NAV: NavItem<GatewaySection>[] = [
+  { key: 'keys', label: '虚拟 Key', icon: <KeyRound size={16} strokeWidth={1.9} /> },
+  { key: 'traffic', label: '实时流量', icon: <Activity size={16} strokeWidth={1.9} /> },
+]
+
+const MANAGE_NAV: NavItem<Exclude<MainTab, 'analytics' | 'gateway'>>[] = [
   { key: 'collect', label: '集成中心', icon: <PlugZap size={16} strokeWidth={1.9} /> },
   { key: 'records', label: '用量明细', icon: <TableProperties size={16} strokeWidth={1.9} /> },
   { key: 'settings', label: '系统设置', icon: <SlidersHorizontal size={16} strokeWidth={1.9} /> },
@@ -63,6 +89,7 @@ const THEME_CYCLE: { mode: ThemeMode; label: string; icon: ReactNode }[] = [
 export default function App() {
   const [tab, setTab] = useState<MainTab>('analytics')
   const [analyticsView, setAnalyticsView] = useState<AnalyticsView>('overview')
+  const [gatewaySection, setGatewaySection] = useState<GatewaySection>('overview')
   const [health, setHealth] = useState<HealthInfo | null>(null)
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => getStoredTheme())
   const [accent, setAccent] = useAccent()
@@ -145,6 +172,57 @@ export default function App() {
             })}
 
             <div className="sidebar-group-label" style={{ marginTop: 10 }}>
+              网关
+            </div>
+            {GATEWAY_NAV.map((item) => (
+              <button
+                key={item.key}
+                className={`side-btn ${tab === 'gateway' && gatewaySection === item.key ? 'active' : ''}`}
+                onClick={() => {
+                  setTab('gateway')
+                  setGatewaySection(item.key)
+                }}
+              >
+                <span className="side-ico">{item.icon}</span>
+                <span>{item.label}</span>
+              </button>
+            ))}
+
+            <div className="sidebar-group-label sidebar-sub-label">模型</div>
+            {GATEWAY_MODEL_NAV.map((item) => (
+              <button
+                key={item.key}
+                className={`side-btn side-btn-nested ${
+                  tab === 'gateway' && gatewaySection === item.key ? 'active' : ''
+                }`}
+                onClick={() => {
+                  setTab('gateway')
+                  setGatewaySection(item.key)
+                }}
+              >
+                <span className="side-ico">{item.icon}</span>
+                <span>{item.label}</span>
+              </button>
+            ))}
+
+            <div className="sidebar-group-label sidebar-sub-label">接入</div>
+            {GATEWAY_OPS_NAV.map((item) => (
+              <button
+                key={item.key}
+                className={`side-btn side-btn-nested ${
+                  tab === 'gateway' && gatewaySection === item.key ? 'active' : ''
+                }`}
+                onClick={() => {
+                  setTab('gateway')
+                  setGatewaySection(item.key)
+                }}
+              >
+                <span className="side-ico">{item.icon}</span>
+                <span>{item.label}</span>
+              </button>
+            ))}
+
+            <div className="sidebar-group-label" style={{ marginTop: 10 }}>
               接入与管理
             </div>
             {MANAGE_NAV.map((item) => (
@@ -196,7 +274,12 @@ export default function App() {
                   onOpenSettings={() => setTab('settings')}
                 />
               )}
-              {tab === 'gateway' && <ProxyGatewayPage />}
+              {tab === 'gateway' && (
+                <ProxyGatewayPage
+                  section={gatewaySection}
+                  onNavigate={(next) => setGatewaySection(next)}
+                />
+              )}
               {tab === 'records' && <Records />}
               {tab === 'collect' && <CollectPage />}
               {tab === 'settings' && <SettingsPage />}

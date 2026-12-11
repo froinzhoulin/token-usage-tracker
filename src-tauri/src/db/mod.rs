@@ -38,7 +38,7 @@ pub fn open(path: &std::path::Path) -> rusqlite::Result<Connection> {
 }
 
 /// 当前 schema 版本。每次结构变更 +1，并在 migrate 中追加增量脚本。
-pub const SCHEMA_VERSION: u32 = 7;
+pub const SCHEMA_VERSION: u32 = 9;
 
 /// 执行增量迁移并 seed 内置价格库。返回迁移后的版本号。
 pub fn migrate(conn: &Connection) -> rusqlite::Result<u32> {
@@ -320,6 +320,48 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<u32> {
                 [],
             )?;
         }
+    }
+
+    if current < 8 {
+        // v2.4: 路由组 —— 若干「渠道 + 模型」的有序集合，Agent 只需填组名
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS proxy_group (
+                id          INTEGER PRIMARY KEY,
+                name        TEXT NOT NULL,
+                slug        TEXT UNIQUE NOT NULL,
+                description TEXT,
+                enabled     INTEGER NOT NULL DEFAULT 1,
+                created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
+             );
+             CREATE TABLE IF NOT EXISTS proxy_group_member (
+                id         INTEGER PRIMARY KEY,
+                group_id   INTEGER NOT NULL REFERENCES proxy_group(id) ON DELETE CASCADE,
+                channel_id INTEGER NOT NULL REFERENCES proxy_channel(id) ON DELETE CASCADE,
+                model      TEXT NOT NULL,
+                position   INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX IF NOT EXISTS idx_proxy_group_member
+                ON proxy_group_member(group_id, position, id);",
+        )?;
+    }
+
+    if current < 9 {
+        // v2.4: 会话亲和（对话留在回答过它的渠道上）+ 请求日志的「选路原因」
+        for col in ["route_code", "route_reason"] {
+            let has_col: bool = conn
+                .prepare("PRAGMA table_info(proxy_request_log)")?
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .any(|name| name == col);
+            if !has_col {
+                conn.execute(
+                    &format!("ALTER TABLE proxy_request_log ADD COLUMN {col} TEXT"),
+                    [],
+                )?;
+            }
+        }
+        crate::gateway::affinity::migrate(conn)?;
     }
 
     // seed 内置厂商/模型/价格(幂等: 仅当 provider 表为空)

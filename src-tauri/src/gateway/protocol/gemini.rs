@@ -66,6 +66,7 @@ pub fn parse_usage(v: &Value) -> Option<ExtractedUsage> {
         prompt_tokens: prompt,
         completion_tokens: completion,
         cached_tokens: cached,
+        cache_write_tokens: None,
     })
 }
 

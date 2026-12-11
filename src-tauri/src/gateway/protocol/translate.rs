@@ -1377,6 +1377,9 @@ impl GeminiToOpenAiStream {
             if u.cached_tokens.is_some() {
                 self.usage.cached_tokens = u.cached_tokens;
             }
+            if u.cache_write_tokens.is_some() {
+                self.usage.cache_write_tokens = u.cache_write_tokens;
+            }
             if u.model.is_some() {
                 self.usage.model = u.model;
             }

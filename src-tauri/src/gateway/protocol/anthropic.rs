@@ -82,6 +82,7 @@ fn extract_anthropic_usage_obj(
         prompt_tokens: prompt,
         completion_tokens: output,
         cached_tokens: cache_read,
+        cache_write_tokens: cache_create,
     })
 }
 
