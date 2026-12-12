@@ -10,6 +10,8 @@ crate-type = ["staticlib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+# 仅 build.rs 用：把 ComCtl32 v6 清单单独编成资源，链给所有产物（与 tauri-build 的资源分开，避免重复）。
+embed-resource = "3"
 
 [dependencies]
 tauri = { version = "2", features = ["tray-icon"] }

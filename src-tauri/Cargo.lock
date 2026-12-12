@@ -4127,6 +4127,7 @@ dependencies = [
  "chrono",
  "csv",
  "dirs 5.0.1",
+ "embed-resource",
  "futures-util",
  "rand 0.8.8",
  "reqwest 0.12.28",
