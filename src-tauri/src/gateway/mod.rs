@@ -1,12 +1,15 @@
 //! v2.0 异步反向代理网关模块入口与生命周期管理器。
 
+pub mod affinity;
 pub mod auth;
+pub mod classify;
 pub mod crypto;
 pub mod guard;
 pub mod mcp;
 pub mod protocol;
 pub mod router;
 pub mod server;
+pub mod smooth;
 pub mod store;
 
 use std::sync::{Arc, Mutex};
@@ -150,6 +153,9 @@ impl GatewayManager {
             limiter: Arc::clone(&self.limiter),
             health: Arc::clone(&self.health),
             key_cursor: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            rounds: Arc::new(smooth::SmoothRounds::new()),
+            affinity: Arc::new(affinity::Affinity::new(Arc::clone(&self.conn))),
+            walk_budget_secs: server::WALK_BUDGET_SECS,
         };
         let app = server::build_router(state);
 
@@ -204,7 +210,24 @@ impl GatewayManager {
     }
 
     /// 渠道连通性测试（在网关专用运行时上异步执行，不阻塞主线程，检查可达性与密钥有效性）
+    /// 测速并把上游模型列表写回渠道（现有行为）。
     pub async fn ping_channel_async(&self, channel_id: i64) -> Result<ChannelPingResult, String> {
+        self.probe_channel_async(channel_id, true).await
+    }
+
+    /// 只拉取上游模型列表，不写库 —— 供「导入模型」界面勾选用。
+    pub async fn fetch_channel_models_async(
+        &self,
+        channel_id: i64,
+    ) -> Result<ChannelPingResult, String> {
+        self.probe_channel_async(channel_id, false).await
+    }
+
+    async fn probe_channel_async(
+        &self,
+        channel_id: i64,
+        persist_models: bool,
+    ) -> Result<ChannelPingResult, String> {
         let ch_sec = {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             store::get_channel_secret_by_id(&conn, channel_id)?
@@ -272,7 +295,7 @@ impl GatewayManager {
                     if resp.status().is_success() {
                         let body_text = resp.text().await.unwrap_or_default();
                         let models = parse_models_from_response(&proto, &body_text);
-                        if !models.is_empty() {
+                        if persist_models && !models.is_empty() {
                             let guard = conn_arc.lock().unwrap_or_else(|e| e.into_inner());
                             let _ = store::update_channel_models(&guard, channel_id, &models);
                         }

@@ -354,15 +354,17 @@ pub fn estimate_cost_usd(
     if prompt <= 0.0 && completion <= 0.0 {
         return None;
     }
-    let cached = (cached_tokens.unwrap_or(0) as f64).clamp(0.0, prompt);
-    let uncached = prompt - cached;
+    // 注意: f64::clamp 在 min > max 时会 panic，负数 prompt 必须先归零再夹取。
+    let prompt_pos = prompt.max(0.0);
+    let cached = (cached_tokens.unwrap_or(0) as f64).max(0.0).min(prompt_pos);
+    let uncached = prompt_pos - cached;
 
     let cached_price = price
         .cached_input_per_mtok
         .unwrap_or(price.input_per_mtok);
 
     let cost = (uncached * price.input_per_mtok + cached * cached_price
-        + completion * price.output_per_mtok)
+        + completion.max(0.0) * price.output_per_mtok)
         / 1_000_000.0;
     Some(cost)
 }
@@ -485,5 +487,50 @@ mod tests {
             .expect("应命中 MiMo 内置价");
         assert_eq!(p.provider_code, "mimo");
         assert_eq!(p.input_per_mtok, 0.435);
+    }
+
+    /// 负数 prompt 会让 `f64::clamp(0.0, prompt)` 在 min > max 时 panic。
+    /// 这里固化"不 panic 且结果有限"的行为。
+    #[test]
+    fn estimate_handles_negative_tokens_without_panic() {
+        let price = PriceRow {
+            model_id: 0,
+            model_name: "t".into(),
+            provider_code: "t".into(),
+            input_per_mtok: 1.0,
+            output_per_mtok: 2.0,
+            cached_input_per_mtok: None,
+            source: "test".into(),
+        };
+        for (p, c, cached) in [
+            (Some(-5), Some(10), Some(3)),
+            (Some(-5), Some(-10), Some(-1)),
+            (Some(10), Some(-10), Some(100)),
+            (Some(0), Some(10), Some(5)),
+        ] {
+            if let Some(v) = estimate_cost_usd(&price, p, c, cached) {
+                assert!(v.is_finite(), "cost 应为有限值, got {v} for {p:?}/{c:?}/{cached:?}");
+                assert!(v >= 0.0, "cost 不应为负, got {v}");
+            }
+        }
+    }
+
+    #[test]
+    fn estimate_cached_is_clamped_to_prompt() {
+        let price = PriceRow {
+            model_id: 0,
+            model_name: "t".into(),
+            provider_code: "t".into(),
+            input_per_mtok: 1.0,
+            output_per_mtok: 2.0,
+            cached_input_per_mtok: Some(0.1),
+            source: "test".into(),
+        };
+        // cached(1000) > prompt(100) 时不应把成本算成负数
+        let v = estimate_cost_usd(&price, Some(100), Some(0), Some(1000)).unwrap();
+        assert!(v >= 0.0, "got {v}");
+        // 全部命中缓存: 100 * 0.1 / 1e6
+        let expect = 100.0 * 0.1 / 1_000_000.0;
+        assert!((v - expect).abs() < 1e-12, "got {v}, expect {expect}");
     }
 }

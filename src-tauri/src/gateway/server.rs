@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,7 +18,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::Router;
 use bytes::Bytes;
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -27,7 +28,9 @@ use crate::collector::UsageReport;
 use crate::domain::price::{estimate_cost_usd, price_for_model_any};
 use crate::domain::records::{self, NewRecord};
 
+use super::affinity::{self, Affinity};
 use super::auth::{self, AuthContext};
+use super::classify::{self, Verdict};
 use super::crypto;
 use super::guard::{self, GuardDecision, RateLimiter};
 use super::protocol::translate::{
@@ -39,10 +42,18 @@ use super::protocol::{
     anthropic, detect_client_protocol, gemini, inspect_request_meta, openai,
     parse_usage_by_protocol, parse_usage_from_sse, ExtractedUsage, Protocol,
 };
-use super::router::{self, ChannelHealth, UpstreamTarget};
+use super::router::{self, ChannelHealth, RoutePlan, UpstreamTarget};
+use super::smooth::SmoothRounds;
 use super::store::{self, NewProxyLog};
 
 const MAX_REQ_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+/// 串行尝试候选渠道的总预算（秒）。低于客户端 600 秒放弃的时间：
+/// 预算耗尽时由网关报错并说明是预算耗尽，而不是让客户端先超时、冤枉某个渠道。
+pub const WALK_BUDGET_SECS: u64 = 540;
+
+/// 剩余预算不到这么久就不再发起新的尝试。
+const MIN_BUDGET_LEFT: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub struct GatewayAppState {
@@ -51,6 +62,12 @@ pub struct GatewayAppState {
     pub limiter: Arc<RateLimiter>,
     pub health: Arc<ChannelHealth>,
     pub key_cursor: Arc<Mutex<HashMap<i64, usize>>>,
+    /// 平滑加权轮询的轮次状态（按路由/渠道分池）
+    pub rounds: Arc<SmoothRounds>,
+    /// 会话亲和记录（与网关共享同一个连接）
+    pub affinity: Arc<Affinity>,
+    /// 串行尝试候选渠道的总预算（秒）
+    pub walk_budget_secs: u64,
 }
 
 pub fn build_router(state: GatewayAppState) -> Router {
@@ -297,6 +314,13 @@ async fn handle_list_models(State(state): State<GatewayAppState>, req: Request) 
                             }
                         }
                     }
+                    // 路由组以 group/<slug> 的形式对外可见
+                    for g in store::list_groups(&conn).unwrap_or_default() {
+                        if g.enabled && !g.members.is_empty() {
+                            seen.entry(format!("group/{}", g.slug))
+                                .or_insert_with(|| "group".to_string());
+                        }
+                    }
                     for rt in routes.iter().filter(|r| r.enabled) {
                         if rt.match_type == "model_exact" {
                             let id = rt.match_pattern.trim();
@@ -385,6 +409,9 @@ async fn handle_proxy_request(State(state): State<GatewayAppState>, req: Request
         Err(e) => return json_error(StatusCode::BAD_REQUEST, &format!("读取请求体失败: {e}")),
     };
 
+    // 这次请求属于哪个对话（识别不出就不做亲和）
+    let conv = affinity::identify(&headers, &body_bytes);
+
     // 1. 短持锁读取配置、鉴权、风控与路由计划
     let (cfg, auth_ctx, guard_decision, requested_model, is_stream, client_proto, route_plan) = {
         let conn = state.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -408,6 +435,8 @@ async fn handle_proxy_request(State(state): State<GatewayAppState>, req: Request
                     code as i64,
                     started_at.elapsed().as_millis() as i64,
                     &msg,
+                    Some("rejected"),
+                    Some("未进入路由：鉴权失败"),
                 );
                 return json_error(status, &msg);
             }
@@ -435,6 +464,8 @@ async fn handle_proxy_request(State(state): State<GatewayAppState>, req: Request
                 429,
                 started_at.elapsed().as_millis() as i64,
                 &reason,
+                Some("rejected"),
+                Some("未进入路由：预算/限流拦截"),
             );
             return json_error(StatusCode::TOO_MANY_REQUESTS, &reason);
         }
@@ -459,8 +490,11 @@ async fn handle_proxy_request(State(state): State<GatewayAppState>, req: Request
             &conn,
             &cfg,
             &state.health,
+            &state.rounds,
             &raw_path,
             req_model.as_deref(),
+            conv.as_ref(),
+            &recorded_at,
         );
         let client_proto = detect_client_protocol(&plan.effective_path);
         let (final_model, final_stream) = if client_proto != prelim_proto {
@@ -494,6 +528,8 @@ async fn handle_proxy_request(State(state): State<GatewayAppState>, req: Request
                             403,
                             started_at.elapsed().as_millis() as i64,
                             &msg,
+                            Some(plan.how.code()),
+                            Some(&route_reason(&plan, None, 0)),
                         );
                         return json_error(StatusCode::FORBIDDEN, &msg);
                     }
@@ -513,46 +549,62 @@ async fn handle_proxy_request(State(state): State<GatewayAppState>, req: Request
     };
 
     if route_plan.candidates.is_empty() {
+        let conn = state.conn.lock().unwrap_or_else(|e| e.into_inner());
+        log_rejected_request(
+            &conn,
+            &req_id,
+            &recorded_at,
+            auth_ctx.virtual_key(),
+            client_proto.as_str(),
+            requested_model.as_deref(),
+            502,
+            started_at.elapsed().as_millis() as i64,
+            "没有可用的上游渠道",
+            Some(route_plan.how.code()),
+            Some(&route_reason(&route_plan, None, 0)),
+        );
         return json_error(StatusCode::BAD_GATEWAY, "没有可用的上游渠道");
     }
 
-    // 虚拟 Key 允许的渠道白名单过滤
-    let candidates: Vec<UpstreamTarget> = if let Some(vk) = auth_ctx.virtual_key() {
-        if !vk.allowed_channel_ids.is_empty() {
-            let filtered: Vec<UpstreamTarget> = route_plan
-                .candidates
-                .into_iter()
-                .filter(|t| {
-                    t.channel_id
-                        .map(|cid| vk.allowed_channel_ids.contains(&cid))
-                        .unwrap_or(false)
-                })
-                .collect();
-            if filtered.is_empty() {
-                let msg = format!(
-                    "虚拟 Key「{}」未授权访问当前路由匹配的渠道",
-                    vk.name
-                );
-                let conn = state.conn.lock().unwrap_or_else(|e| e.into_inner());
-                log_rejected_request(
-                    &conn,
-                    &req_id,
-                    &recorded_at,
-                    Some(vk),
-                    client_proto.as_str(),
-                    requested_model.as_deref(),
-                    403,
-                    started_at.elapsed().as_millis() as i64,
-                    &msg,
-                );
-                return json_error(StatusCode::FORBIDDEN, &msg);
+    // 虚拟 Key 允许的渠道白名单过滤（候选取走后 route_plan 仍要留着记选路原因）
+    let mut route_plan = route_plan;
+    let candidates: Vec<UpstreamTarget> = {
+        let all = std::mem::take(&mut route_plan.candidates);
+        match auth_ctx.virtual_key() {
+            Some(vk) if !vk.allowed_channel_ids.is_empty() => {
+                let filtered: Vec<UpstreamTarget> = all
+                    .into_iter()
+                    .filter(|t| {
+                        t.channel_id
+                            .map(|cid| vk.allowed_channel_ids.contains(&cid))
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                if filtered.is_empty() {
+                    let msg = format!(
+                        "虚拟 Key「{}」未授权访问当前路由匹配的渠道",
+                        vk.name
+                    );
+                    let conn = state.conn.lock().unwrap_or_else(|e| e.into_inner());
+                    log_rejected_request(
+                        &conn,
+                        &req_id,
+                        &recorded_at,
+                        Some(vk),
+                        client_proto.as_str(),
+                        requested_model.as_deref(),
+                        403,
+                        started_at.elapsed().as_millis() as i64,
+                        &msg,
+                        Some(route_plan.how.code()),
+                        Some(&route_reason(&route_plan, None, 0)),
+                    );
+                    return json_error(StatusCode::FORBIDDEN, &msg);
+                }
+                filtered
             }
-            filtered
-        } else {
-            route_plan.candidates
+            _ => all,
         }
-    } else {
-        route_plan.candidates
     };
 
     let captured_req_body = if cfg.capture_payload {
@@ -566,55 +618,143 @@ async fn handle_proxy_request(State(state): State<GatewayAppState>, req: Request
         _ => None,
     };
 
-    // 2. 按优先级遍历候选渠道（支持同渠道多 Key 轮询与 429 自动换 Key，再触发跨渠道 Failover）
+    let ctx = RequestContext {
+        req_id,
+        recorded_at,
+        auth_ctx,
+        client_proto,
+        requested_model,
+        is_stream,
+        capture_payload: cfg.capture_payload,
+        captured_req_body,
+        guard_warn_note,
+        plan: route_plan,
+    };
+
+    // 2. 按优先级遍历候选渠道（同渠道多 Key 轮询 + 失败分类驱动的换 Key / 换渠道 / 冷却）
     let mut failover_trace: Vec<String> = Vec::new();
     let total_candidates = candidates.len();
+    let walk_budget = Duration::from_secs(state.walk_budget_secs);
+    // 上游没答上来的最后一个候选（如实转告它的错误时用）
+    let mut last_failure: Option<LastFailure> = None;
 
-    for (attempt_idx, target) in candidates.iter().enumerate() {
+    'walk: for (attempt_idx, target) in candidates.iter().enumerate() {
         let is_last_channel = attempt_idx + 1 >= total_candidates;
         let upstream_proto = Protocol::from_str(&target.protocol);
-        let translated = client_proto != upstream_proto
+        let translated = ctx.client_proto != upstream_proto
             && matches!(
-                (client_proto, upstream_proto),
+                (ctx.client_proto, upstream_proto),
                 (Protocol::Anthropic, Protocol::OpenAI)
                     | (Protocol::OpenAI, Protocol::Anthropic)
                     | (Protocol::OpenAI, Protocol::Gemini)
                     | (Protocol::Anthropic, Protocol::Gemini)
             );
 
-        // 构造目标路径与请求体
+        // 组级总预算：串行尝试不能无限拖下去。预算耗尽时由网关报错并说明是预算耗尽，
+        // 而不是让客户端先超时、冤枉某个渠道。
+        let budget_left = walk_budget.saturating_sub(started_at.elapsed());
+        if attempt_idx > 0 && budget_left < MIN_BUDGET_LEFT {
+            let msg = format!(
+                "在 {} 秒总预算内没有候选渠道应答（已尝试 {} 个）：{}",
+                state.walk_budget_secs,
+                attempt_idx,
+                failover_trace.join(" | ")
+            );
+            let conn = state.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = store::insert_request_log(
+                &conn,
+                &NewProxyLog {
+                    request_id: ctx.req_id.clone(),
+                    recorded_at: ctx.recorded_at.clone(),
+                    virtual_key_id: ctx.auth_ctx.virtual_key().map(|k| k.id),
+                    virtual_key_name: ctx.auth_ctx.virtual_key().map(|k| k.name.clone()),
+                    client_protocol: ctx.client_proto.as_str().into(),
+                    upstream_protocol: upstream_proto.as_str().into(),
+                    translated,
+                    channel_id: target.channel_id,
+                    channel_name: Some(target.channel_name.clone()),
+                    requested_model: ctx.requested_model.clone(),
+                    status_code: 504,
+                    is_stream: ctx.is_stream,
+                    ttft_ms: None,
+                    total_ms: started_at.elapsed().as_millis() as i64,
+                    error_message: Some(msg.clone()),
+                    failover_trace: std::mem::take(&mut failover_trace),
+                    route_code: Some(ctx.plan.how.code().to_string()),
+                    route_reason: Some(route_reason(&ctx.plan, None, attempt_idx)),
+                    req_body: ctx.captured_req_body.clone(),
+                    ..Default::default()
+                },
+            );
+            return json_error(StatusCode::GATEWAY_TIMEOUT, &msg);
+        }
+
+        // 构造目标路径与请求体。组成员用自己的模型覆盖客户端请求的模型名。
+        let effective_rewrite = target
+            .model_override
+            .as_deref()
+            .or(ctx.plan.rewrite_model.as_deref());
         let (upstream_path, out_body, actual_model, extra_query) = match prepare_upstream_payload(
-            client_proto,
+            ctx.client_proto,
             upstream_proto,
-            &route_plan.effective_path,
+            &ctx.plan.effective_path,
             &body_bytes,
-            route_plan.rewrite_model.as_deref(),
-            requested_model.as_deref(),
+            effective_rewrite,
+            ctx.requested_model.as_deref(),
         ) {
             Ok(res) => res,
             Err(e) => {
                 let conn = state.conn.lock().unwrap_or_else(|e| e.into_inner());
                 log_rejected_request(
                     &conn,
-                    &req_id,
-                    &recorded_at,
-                    auth_ctx.virtual_key(),
-                    client_proto.as_str(),
-                    requested_model.as_deref(),
+                    &ctx.req_id,
+                    &ctx.recorded_at,
+                    ctx.auth_ctx.virtual_key(),
+                    ctx.client_proto.as_str(),
+                    ctx.requested_model.as_deref(),
                     400,
                     started_at.elapsed().as_millis() as i64,
                     &e,
+                    Some(ctx.plan.how.code()),
+                    Some(&route_reason(&ctx.plan, None, attempt_idx)),
                 );
                 return json_error(StatusCode::BAD_REQUEST, &e);
             }
         };
 
         // 解析上游 API Key 池（支持多 Key 轮询与 429 换 Key 重试）
-        let key_pool = match resolve_upstream_key_pool(target, &auth_ctx, &state.key_cursor) {
+        let key_pool = match resolve_upstream_key_pool(target, &ctx.auth_ctx, &state.key_cursor) {
             Ok(pool) => pool,
             Err(e) => {
                 failover_trace.push(format!("{}: 密钥解密失败({e})", target.channel_name));
                 if is_last_channel {
+                    let conn = state.conn.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = store::insert_request_log(
+                        &conn,
+                        &NewProxyLog {
+                            request_id: ctx.req_id.clone(),
+                            recorded_at: ctx.recorded_at.clone(),
+                            virtual_key_id: ctx.auth_ctx.virtual_key().map(|k| k.id),
+                            virtual_key_name: ctx.auth_ctx.virtual_key().map(|k| k.name.clone()),
+                            client_protocol: ctx.client_proto.as_str().into(),
+                            upstream_protocol: upstream_proto.as_str().into(),
+                            translated,
+                            channel_id: target.channel_id,
+                            channel_name: Some(target.channel_name.clone()),
+                            requested_model: ctx.requested_model.clone(),
+                            actual_model,
+                            status_code: 500,
+                            is_stream: ctx.is_stream,
+                            ttft_ms: None,
+                            total_ms: started_at.elapsed().as_millis() as i64,
+                            error_message: Some(e.clone()),
+                            failover_trace: std::mem::take(&mut failover_trace),
+                            route_code: Some(ctx.plan.how.code().to_string()),
+                            route_reason: Some(route_reason(&ctx.plan, None, attempt_idx)),
+                            req_body: ctx.captured_req_body.clone(),
+                            ..Default::default()
+                        },
+                    );
                     return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e);
                 }
                 continue;
@@ -622,7 +762,7 @@ async fn handle_proxy_request(State(state): State<GatewayAppState>, req: Request
         };
 
         // 对 Gemini 清理 query 里的本地虚拟 key 参数（避免泄露给上游）
-        let base_query = if matches!(auth_ctx, AuthContext::VirtualKey(_)) {
+        let base_query = if matches!(ctx.auth_ctx, AuthContext::VirtualKey(_)) {
             strip_query_key(query.as_deref())
         } else {
             query.clone()
@@ -634,16 +774,17 @@ async fn handle_proxy_request(State(state): State<GatewayAppState>, req: Request
             (None, None) => None,
         };
         let url = router::build_upstream_url(&target.base_url, &upstream_path, final_query.as_deref());
+        // 单次尝试的时间不超过剩余预算：预算快到点时不再开一个完整超时的请求
+        let attempt_timeout = Duration::from_secs(target.timeout_secs).min(budget_left);
 
         let pool_len = key_pool.len();
         for (k_idx, upstream_key_opt) in key_pool.into_iter().enumerate() {
             let is_last_key = k_idx + 1 >= pool_len;
-            let is_last = is_last_channel && is_last_key;
 
             let mut req_builder = state
                 .http
                 .request(method.clone(), &url)
-                .timeout(Duration::from_secs(target.timeout_secs));
+                .timeout(attempt_timeout);
 
             // 注入协议头与透传安全头
             req_builder = attach_upstream_headers(
@@ -661,36 +802,41 @@ async fn handle_proxy_request(State(state): State<GatewayAppState>, req: Request
             let upstream_resp = match req_builder.send().await {
                 Ok(r) => r,
                 Err(e) => {
-                    let err_msg = format!("{}: 网络/超时错误({e})", target.channel_name);
+                    let verdict = classify::classify_transport(e.is_timeout());
+                    let err_msg = format!(
+                        "{}: {}（{e}）",
+                        target.channel_name,
+                        verdict.failure.note()
+                    );
                     failover_trace.push(err_msg.clone());
-                    if let Some(cid) = target.channel_id {
-                        state.health.mark_unhealthy(cid, 30);
-                    }
-                    if !is_last_channel {
+                    settle_failure(&state, &ctx, target, verdict);
+                    if verdict.try_next && !is_last_channel {
                         break;
                     }
                     let conn = state.conn.lock().unwrap_or_else(|e| e.into_inner());
                     let _ = store::insert_request_log(
                         &conn,
                         &NewProxyLog {
-                            request_id: req_id,
-                            recorded_at,
-                            virtual_key_id: auth_ctx.virtual_key().map(|k| k.id),
-                            virtual_key_name: auth_ctx.virtual_key().map(|k| k.name.clone()),
-                            client_protocol: client_proto.as_str().into(),
+                            request_id: ctx.req_id.clone(),
+                            recorded_at: ctx.recorded_at.clone(),
+                            virtual_key_id: ctx.auth_ctx.virtual_key().map(|k| k.id),
+                            virtual_key_name: ctx.auth_ctx.virtual_key().map(|k| k.name.clone()),
+                            client_protocol: ctx.client_proto.as_str().into(),
                             upstream_protocol: upstream_proto.as_str().into(),
                             translated,
                             channel_id: target.channel_id,
                             channel_name: Some(target.channel_name.clone()),
-                            requested_model,
-                            actual_model,
+                            requested_model: ctx.requested_model.clone(),
+                            actual_model: actual_model.clone(),
                             status_code: 502,
-                            is_stream,
+                            is_stream: ctx.is_stream,
                             ttft_ms: None,
                             total_ms: started_at.elapsed().as_millis() as i64,
                             error_message: Some(err_msg.clone()),
-                            failover_trace,
-                            req_body: captured_req_body,
+                            failover_trace: std::mem::take(&mut failover_trace),
+                            route_code: Some(ctx.plan.how.code().to_string()),
+                            route_reason: Some(route_reason(&ctx.plan, None, attempt_idx)),
+                            req_body: ctx.captured_req_body.clone(),
                             ..Default::default()
                         },
                     );
@@ -700,77 +846,185 @@ async fn handle_proxy_request(State(state): State<GatewayAppState>, req: Request
 
             let status = upstream_resp.status();
             let status_u16 = status.as_u16();
+            let resp_headers = upstream_resp.headers().clone();
 
-            // 同渠道多 Key：遇到 429/401/403 且池中还有其它 Key → 立即轮换下一把 Key
-            if matches!(status_u16, 429 | 401 | 403) && !is_last_key {
-                failover_trace.push(format!(
-                    "{}: Key#{} HTTP {status_u16}，自动轮换下一把 Key",
+            // 失败分类：不是所有失败都该冷却，也不是所有失败都该换渠道。
+            // 需要看响应体才能分类的状态（400/422/429/5xx）先把体读出来；其余的先只看
+            // 状态码，决定要原样转告时再读。
+            if !status.is_success() {
+                let mut held_body: Option<Bytes> = None;
+                let mut unread_resp: Option<reqwest::Response> = None;
+                let verdict = if classify::needs_body(status_u16) {
+                    match upstream_resp.bytes().await {
+                        Ok(b) => {
+                            let v = classify::classify_response(status_u16, &resp_headers, &b);
+                            held_body = Some(b);
+                            v
+                        }
+                        // 读不出上游到底说了什么：不敢当它是请求的错，也不当它是账号的错
+                        Err(_) => Verdict::AMBIGUOUS,
+                    }
+                } else {
+                    unread_resp = Some(upstream_resp);
+                    classify::classify_response(status_u16, &resp_headers, b"")
+                };
+                let mut trace_msg = format!(
+                    "{}: HTTP {status_u16}（{}）",
                     target.channel_name,
-                    k_idx + 1
-                ));
-                continue;
-            }
-
-            // 遇到 429 或 5xx 且还有备用渠道 → 冷却并自动 Failover
-            if (status_u16 == 429 || status_u16 >= 500) && !is_last {
-                let trace_msg = format!("{}: HTTP {status_u16} 触发切换", target.channel_name);
+                    verdict.failure.note()
+                );
+                if verdict.rests {
+                    trace_msg.push_str(&format!("，冷却 {} 秒", verdict.rest_secs));
+                }
                 failover_trace.push(trace_msg.clone());
-                if let Some(cid) = target.channel_id {
-                    state.health.mark_unhealthy(cid, 30);
+
+                // 同渠道多 Key：限流 / Key 无效时先换一把 Key
+                if verdict.rotate_key && !is_last_key {
+                    failover_trace.push(format!(
+                        "{}: Key#{} 不可用，自动轮换下一把 Key",
+                        target.channel_name,
+                        k_idx + 1
+                    ));
+                    continue;
                 }
-                if let Ok(conn) = state.conn.lock() {
-                    let dedup = format!("failover:{}:{status_u16}", target.channel_name);
-                    crate::notifier::notify_if_enabled(
-                        &conn,
-                        Some(&dedup),
-                        "Token Usage Tracker · 上游故障切换",
-                        &format!("{trace_msg}，已自动切往备用渠道"),
-                    );
+
+                settle_failure(&state, &ctx, target, verdict);
+
+                // 换下一个候选
+                if verdict.try_next && !is_last_channel {
+                    if verdict.rests {
+                        if let Ok(conn) = state.conn.lock() {
+                            let dedup = format!("failover:{}:{status_u16}", target.channel_name);
+                            crate::notifier::notify_if_enabled(
+                                &conn,
+                                Some(&dedup),
+                                "Token Usage Tracker · 上游故障切换",
+                                &format!("{trace_msg}，已自动切往备用渠道"),
+                            );
+                        }
+                    }
+                    break;
                 }
-                break;
+
+                // 不换渠道（请求自己的错、或这是最后一个候选）：上游的回应如实交给客户端
+                let body = match held_body {
+                    Some(b) => b,
+                    None => match unread_resp {
+                        Some(r) => r.bytes().await.unwrap_or_default(),
+                        None => Bytes::new(),
+                    },
+                };
+                last_failure = Some(LastFailure {
+                    status,
+                    headers: resp_headers,
+                    body,
+                    attempt_idx,
+                    target: target.clone(),
+                    upstream_proto,
+                    translated,
+                    actual_model: actual_model.clone(),
+                });
+                break 'walk;
             }
 
-            if status.is_success() {
-                if let Some(cid) = target.channel_id {
-                    state.health.mark_healthy(cid);
+            if let Some(cid) = target.channel_id {
+                state.health.mark_healthy(cid);
+            }
+            // 实际回答的渠道与轮次选中的不同（亲和把它留在了别处，或故障转移）：把这一轮
+            // 改记给实际回答者，轮次统计的才是真实负载。
+            if let (Some(ref turn), Some(cid)) = (&ctx.plan.weighted, target.channel_id) {
+                let actual = cid.to_string();
+                if actual != turn.picked {
+                    state.rounds.charge_to(&turn.pool, &turn.picked, &actual);
                 }
             }
 
             // 3A. 流式响应处理（SSE 实时透传或实时双向转换）
-            let resp_ct = upstream_resp
-                .headers()
+            let resp_ct = resp_headers
                 .get("content-type")
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            let is_sse_resp =
-                status.is_success() && (is_stream || resp_ct.contains("text/event-stream"));
+            let is_sse_resp = ctx.is_stream || resp_ct.contains("text/event-stream");
 
             if is_sse_resp {
+                // 首个内容门槛：先扣住上游的流，确认它真的开始产出内容再放行。
+                // 在这之前失败，客户端一个字节都还没收到，可以安全地换下一个候选。
+                let primed = match prime_stream(upstream_resp).await {
+                    Ok(p) => p,
+                    Err((reason, verdict)) => {
+                        let trace_msg = format!(
+                            "{}: {reason}（{}）",
+                            target.channel_name,
+                            verdict.failure.note()
+                        );
+                        failover_trace.push(trace_msg.clone());
+                        if verdict.rotate_key && !is_last_key {
+                            // 同一渠道还有别的 Key：先换 Key，不因为一把 Key 冷却整个渠道
+                            continue;
+                        }
+                        settle_failure(&state, &ctx, target, verdict);
+                        if verdict.try_next && !is_last_channel {
+                            break;
+                        }
+                        let conn = state.conn.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = store::insert_request_log(
+                            &conn,
+                            &NewProxyLog {
+                                request_id: ctx.req_id.clone(),
+                                recorded_at: ctx.recorded_at.clone(),
+                                virtual_key_id: ctx.auth_ctx.virtual_key().map(|k| k.id),
+                                virtual_key_name: ctx.auth_ctx.virtual_key().map(|k| k.name.clone()),
+                                client_protocol: ctx.client_proto.as_str().into(),
+                                upstream_protocol: upstream_proto.as_str().into(),
+                                translated,
+                                channel_id: target.channel_id,
+                                channel_name: Some(target.channel_name.clone()),
+                                requested_model: ctx.requested_model.clone(),
+                                actual_model: actual_model.clone(),
+                                status_code: 502,
+                                is_stream: true,
+                                ttft_ms: None,
+                                total_ms: started_at.elapsed().as_millis() as i64,
+                                error_message: Some(trace_msg.clone()),
+                                failover_trace: std::mem::take(&mut failover_trace),
+                                route_code: Some(ctx.plan.how.code().to_string()),
+                                route_reason: Some(route_reason(&ctx.plan, None, attempt_idx)),
+                                req_body: ctx.captured_req_body.clone(),
+                                ..Default::default()
+                            },
+                        );
+                        return json_error(
+                            StatusCode::BAD_GATEWAY,
+                            &format!("上游流式响应失败: {trace_msg}"),
+                        );
+                    }
+                };
                 return handle_streaming_response(
                     state.clone(),
-                    upstream_resp,
+                    primed,
                     StreamContext {
-                        req_id,
-                        recorded_at,
+                        req_id: ctx.req_id.clone(),
+                        recorded_at: ctx.recorded_at.clone(),
                         started_at,
-                        auth_ctx,
-                        client_proto,
+                        auth_ctx: ctx.auth_ctx.clone(),
+                        client_proto: ctx.client_proto,
                         upstream_proto,
                         translated,
                         target: target.clone(),
-                        requested_model,
+                        requested_model: ctx.requested_model.clone(),
                         actual_model,
-                        failover_trace,
-                        capture_payload: cfg.capture_payload,
-                        captured_req_body,
-                        guard_warn_note,
+                        failover_trace: std::mem::take(&mut failover_trace),
+                        capture_payload: ctx.capture_payload,
+                        captured_req_body: ctx.captured_req_body.clone(),
+                        guard_warn_note: ctx.guard_warn_note.clone(),
+                        plan: ctx.plan.clone(),
+                        attempt_idx,
                     },
                 );
             }
 
             // 3B. 非流式响应处理
-            let resp_headers = upstream_resp.headers().clone();
             let resp_bytes = match upstream_resp.bytes().await {
                 Ok(b) => b,
                 Err(e) => {
@@ -778,30 +1032,30 @@ async fn handle_proxy_request(State(state): State<GatewayAppState>, req: Request
                 }
             };
 
-            let (final_bytes, usage) = if status.is_success() && translated {
-                match (client_proto, upstream_proto) {
+            let (final_bytes, usage) = if translated {
+                match (ctx.client_proto, upstream_proto) {
                     (Protocol::Anthropic, Protocol::OpenAI) => {
-                        match openai_resp_to_anthropic(&resp_bytes, requested_model.as_deref()) {
+                        match openai_resp_to_anthropic(&resp_bytes, ctx.requested_model.as_deref()) {
                             Ok(pair) => pair,
                             Err(_) => (resp_bytes.to_vec(), ExtractedUsage::default()),
                         }
                     }
                     (Protocol::OpenAI, Protocol::Anthropic) => {
-                        match anthropic_resp_to_openai(&resp_bytes, requested_model.as_deref()) {
+                        match anthropic_resp_to_openai(&resp_bytes, ctx.requested_model.as_deref()) {
                             Ok(pair) => pair,
                             Err(_) => (resp_bytes.to_vec(), ExtractedUsage::default()),
                         }
                     }
                     (Protocol::OpenAI, Protocol::Gemini) => {
-                        match gemini_resp_to_openai(&resp_bytes, requested_model.as_deref()) {
+                        match gemini_resp_to_openai(&resp_bytes, ctx.requested_model.as_deref()) {
                             Ok(pair) => pair,
                             Err(_) => (resp_bytes.to_vec(), ExtractedUsage::default()),
                         }
                     }
                     (Protocol::Anthropic, Protocol::Gemini) => {
-                        match gemini_resp_to_openai(&resp_bytes, requested_model.as_deref()) {
+                        match gemini_resp_to_openai(&resp_bytes, ctx.requested_model.as_deref()) {
                             Ok((oai_bytes, g_usage)) => {
-                                match openai_resp_to_anthropic(&oai_bytes, requested_model.as_deref()) {
+                                match openai_resp_to_anthropic(&oai_bytes, ctx.requested_model.as_deref()) {
                                     Ok((ant_bytes, _)) => (ant_bytes, g_usage),
                                     Err(_) => (oai_bytes, g_usage),
                                 }
@@ -820,48 +1074,40 @@ async fn handle_proxy_request(State(state): State<GatewayAppState>, req: Request
             };
 
             let total_ms = started_at.elapsed().as_millis() as i64;
-            let err_msg = if status.is_success() {
-                guard_warn_note
-            } else {
-                Some(
-                    String::from_utf8_lossy(&resp_bytes)
-                        .chars()
-                        .take(400)
-                        .collect(),
-                )
-            };
-
-            let captured_resp = if cfg.capture_payload {
+            let captured_resp = if ctx.capture_payload {
                 Some(String::from_utf8_lossy(&final_bytes).to_string())
             } else {
                 None
             };
+
+            // 会话亲和：这个对话由这个渠道回答了，读写了多少缓存
+            remember_conversation(&state, &ctx.plan, target.channel_id, &usage);
 
             {
                 let conn = state.conn.lock().unwrap_or_else(|e| e.into_inner());
                 let cost_usd = record_usage_and_estimate(
                     &conn,
                     &usage,
-                    actual_model.as_deref().or(requested_model.as_deref()),
+                    actual_model.as_deref().or(ctx.requested_model.as_deref()),
                     target,
-                    &auth_ctx,
-                    &req_id,
-                    &recorded_at,
+                    &ctx.auth_ctx,
+                    &ctx.req_id,
+                    &ctx.recorded_at,
                     translated,
                 );
                 let _ = store::insert_request_log(
                     &conn,
                     &NewProxyLog {
-                        request_id: req_id,
-                        recorded_at,
-                        virtual_key_id: auth_ctx.virtual_key().map(|k| k.id),
-                        virtual_key_name: auth_ctx.virtual_key().map(|k| k.name.clone()),
-                        client_protocol: client_proto.as_str().into(),
+                        request_id: ctx.req_id.clone(),
+                        recorded_at: ctx.recorded_at.clone(),
+                        virtual_key_id: ctx.auth_ctx.virtual_key().map(|k| k.id),
+                        virtual_key_name: ctx.auth_ctx.virtual_key().map(|k| k.name.clone()),
+                        client_protocol: ctx.client_proto.as_str().into(),
                         upstream_protocol: upstream_proto.as_str().into(),
                         translated,
                         channel_id: target.channel_id,
                         channel_name: Some(target.channel_name.clone()),
-                        requested_model,
+                        requested_model: ctx.requested_model.clone(),
                         actual_model: usage.model.or(actual_model),
                         status_code: status_u16 as i64,
                         is_stream: false,
@@ -871,9 +1117,11 @@ async fn handle_proxy_request(State(state): State<GatewayAppState>, req: Request
                         completion_tokens: usage.completion_tokens,
                         cached_tokens: usage.cached_tokens,
                         cost_usd,
-                        error_message: err_msg,
-                        failover_trace,
-                        req_body: captured_req_body,
+                        error_message: ctx.guard_warn_note.clone(),
+                        failover_trace: std::mem::take(&mut failover_trace),
+                        route_code: Some(ctx.plan.how.code().to_string()),
+                        route_reason: Some(route_reason(&ctx.plan, Some(target), attempt_idx)),
+                        req_body: ctx.captured_req_body.clone(),
                         resp_body: captured_resp,
                     },
                 );
@@ -900,7 +1148,307 @@ async fn handle_proxy_request(State(state): State<GatewayAppState>, req: Request
         }
     }
 
-    json_error(StatusCode::BAD_GATEWAY, "所有候选上游渠道均不可用")
+    // 所有候选都答不了：最后一个候选的上游回应如实交给客户端（客户端看到的是真实的上游错误），
+    // 没有这样的回应时给 502。
+    let Some(f) = last_failure else {
+        return json_error(StatusCode::BAD_GATEWAY, "所有候选上游渠道均不可用");
+    };
+    let body = f.body;
+    let total_ms = started_at.elapsed().as_millis() as i64;
+    let err_msg: String = String::from_utf8_lossy(&body).chars().take(400).collect();
+    let captured_resp = ctx.capture_payload.then(|| {
+        String::from_utf8_lossy(&body)
+            .chars()
+            .take(4096)
+            .collect::<String>()
+    });
+    {
+        let conn = state.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = store::insert_request_log(
+            &conn,
+            &NewProxyLog {
+                request_id: ctx.req_id.clone(),
+                recorded_at: ctx.recorded_at.clone(),
+                virtual_key_id: ctx.auth_ctx.virtual_key().map(|k| k.id),
+                virtual_key_name: ctx.auth_ctx.virtual_key().map(|k| k.name.clone()),
+                client_protocol: ctx.client_proto.as_str().into(),
+                upstream_protocol: f.upstream_proto.as_str().into(),
+                translated: f.translated,
+                channel_id: f.target.channel_id,
+                channel_name: Some(f.target.channel_name.clone()),
+                requested_model: ctx.requested_model.clone(),
+                actual_model: f.actual_model.clone(),
+                status_code: f.status.as_u16() as i64,
+                is_stream: false,
+                ttft_ms: Some(total_ms),
+                total_ms,
+                error_message: Some(err_msg),
+                failover_trace: std::mem::take(&mut failover_trace),
+                route_code: Some(ctx.plan.how.code().to_string()),
+                route_reason: Some(route_reason(&ctx.plan, None, f.attempt_idx)),
+                req_body: ctx.captured_req_body.clone(),
+                resp_body: captured_resp,
+                ..Default::default()
+            },
+        );
+    }
+    let mut builder = Response::builder().status(f.status);
+    for (k, v) in f.headers.iter() {
+        let name = k.as_str().to_ascii_lowercase();
+        if matches!(
+            name.as_str(),
+            "transfer-encoding" | "content-length" | "connection" | "content-encoding"
+        ) {
+            continue;
+        }
+        builder = builder.header(k, v);
+    }
+    let resp = builder
+        .body(Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    with_cors(resp)
+}
+
+/// 一次请求从头到尾的上下文（多个日志点共用，避免各自 move 字段）。
+struct RequestContext {
+    req_id: String,
+    recorded_at: String,
+    auth_ctx: AuthContext,
+    client_proto: Protocol,
+    requested_model: Option<String>,
+    is_stream: bool,
+    capture_payload: bool,
+    captured_req_body: Option<String>,
+    guard_warn_note: Option<String>,
+    plan: RoutePlan,
+}
+
+/// 最后一个候选的上游失败回应：所有候选都答不了时如实交给客户端。
+struct LastFailure {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Bytes,
+    attempt_idx: usize,
+    target: UpstreamTarget,
+    upstream_proto: Protocol,
+    translated: bool,
+    actual_model: Option<String>,
+}
+
+/// 按分类结果处置一次失败：该冷却的冷却；渠道是回答过这个对话的那个时丢掉亲和。
+fn settle_failure(state: &GatewayAppState, ctx: &RequestContext, target: &UpstreamTarget, verdict: Verdict) {
+    if verdict.rests {
+        if let Some(cid) = target.channel_id {
+            state.health.mark_unhealthy(cid, verdict.rest_secs);
+        }
+    }
+    if verdict.failure.is_channel_fault() {
+        forget_conversation(state, &ctx.plan, target.channel_id);
+    }
+}
+
+/// 已通过「首个内容」门槛的上游流：扣住的前缀 + 后续流。
+struct PrimedStream {
+    status: StatusCode,
+    buffered: Vec<Bytes>,
+    stream: Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>,
+}
+
+/// 这次请求的「选路原因」：怎么路由的、亲和有没有命中、实际由谁回答。
+fn route_reason(plan: &RoutePlan, answered: Option<&UpstreamTarget>, attempt_idx: usize) -> String {
+    let mut parts = vec![plan.how.describe()];
+    if let Some(ref aff) = plan.affinity {
+        let why = match aff.why {
+            affinity::Why::First => "首次，没有亲和",
+            affinity::Why::Turn => "轮内，留在原渠道",
+            affinity::Why::Cache => "缓存值得留，留在原渠道",
+            affinity::Why::NoCache => "缓存太少，不留",
+            affinity::Why::Cold => "缓存已冷，不留",
+            affinity::Why::Resting => "原渠道冷却中，不留",
+            affinity::Why::Gone => "原渠道已不在候选里",
+        };
+        parts.push(format!("会话亲和：{why}"));
+    }
+    if let Some(t) = answered {
+        if attempt_idx == 0 {
+            parts.push(format!("{} 回答", t.channel_name));
+        } else {
+            parts.push(format!(
+                "故障转移：第 {} 个候选 {} 回答",
+                attempt_idx + 1,
+                t.channel_name
+            ));
+        }
+    } else {
+        parts.push("没有候选成功应答".into());
+    }
+    parts.join("；")
+}
+
+/// 记下这个对话由哪个渠道回答（仅 weighted 路由）。渠道是请求的错（被拒、过长）
+/// 时不记：换谁都一样，留着亲和，Agent 重试时还能读回缓存。
+fn remember_conversation(
+    state: &GatewayAppState,
+    plan: &RoutePlan,
+    channel_id: Option<i64>,
+    usage: &ExtractedUsage,
+) {
+    if plan.weighted.is_none() {
+        return;
+    }
+    let Some(ref aff) = plan.affinity else {
+        return;
+    };
+    let Some(cid) = channel_id else {
+        return;
+    };
+    if !usage.has_tokens() {
+        return;
+    }
+    let (read, write) = usage.cache_touched();
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    state.affinity.remember(&aff.key, cid, read, write, &now);
+}
+
+/// 渠道答不了这个对话时，丢掉它在对话上的亲和记录：Agent 的重试按路由走，
+/// 而不是回到刚刚失败的那个渠道。只丢「回答过它的那个渠道」的记录 ——
+/// 别的候选失败不关它的事。
+fn forget_conversation(state: &GatewayAppState, plan: &RoutePlan, channel_id: Option<i64>) {
+    if plan.weighted.is_none() {
+        return;
+    }
+    let Some(ref aff) = plan.affinity else {
+        return;
+    };
+    if aff.channel_id.is_some() && aff.channel_id == channel_id {
+        state.affinity.forget(&aff.key);
+    }
+}
+
+/// 流式响应的「首个内容」门槛：扣住上游的流，直到确认它真的开始产出内容。
+///
+/// 客户端此时还没有收到任何字节，所以在这之前失败可以安全地换下一个候选渠道，
+/// 客户端看到的仍是一次完整的回答。一旦放行（见 `handle_streaming_response`），
+/// 再失败就只能如实报错，不能假装正常结束。
+///
+/// 视为「产出内容前失败」的情况：
+///   - 传输层错误（连接被重置、读超时等）
+///   - 流里第一个事件就是错误（上游 HTTP 200 却吐了 `event: error` / `{"error":...}`）
+///   - 一个字节都没产出就结束
+///
+/// 已知取舍：门槛是「第一个非空且非错误的 chunk」，而不是「第一个内容块」。
+/// 上游若先发 `message_start` 这类引导事件、随后才失败，这里已经放行，
+/// 只能如实报错而无法回退。
+async fn prime_stream(resp: reqwest::Response) -> Result<PrimedStream, (String, Verdict)> {
+    let status = resp.status();
+    let mut stream: Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>> =
+        Box::pin(resp.bytes_stream());
+    loop {
+        let Some(chunk_res) = stream.next().await else {
+            return Err((
+                "上游流在产出任何内容前就结束了".to_string(),
+                classify::classify_empty(),
+            ));
+        };
+        match chunk_res {
+            Err(e) => {
+                return Err((
+                    format!("上游流在产出内容前中断: {e}"),
+                    classify::classify_transport(e.is_timeout()),
+                ))
+            }
+            Ok(c) if c.is_empty() => continue,
+            Ok(c) => {
+                let text = String::from_utf8_lossy(&c);
+                if let Some(reason) = scan_inband_error(&text) {
+                    return Err((reason, classify::classify_inband(&text)));
+                }
+                return Ok(PrimedStream {
+                    status,
+                    buffered: vec![c],
+                    stream,
+                });
+            }
+        }
+    }
+}
+
+/// 识别流里的带内错误：上游返回 HTTP 200，但在流里吐了错误事件。
+fn scan_inband_error(text: &str) -> Option<String> {
+    text.lines().find_map(find_inband_error)
+}
+
+fn find_inband_error(line: &str) -> Option<String> {
+    let t = line.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(rest) = t.strip_prefix("event:") {
+        return (rest.trim() == "error").then(|| "上游在流中返回 error 事件".to_string());
+    }
+    let data = t.strip_prefix("data:")?.trim();
+    if data.is_empty() || data == "[DONE]" {
+        return None;
+    }
+    let v: Value = serde_json::from_str(data).ok()?;
+    let is_error =
+        v.get("type").and_then(|x| x.as_str()) == Some("error") || v.get("error").is_some();
+    if !is_error {
+        return None;
+    }
+    let msg = v
+        .get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(|m| m.as_str())
+        .or_else(|| v.get("error").and_then(|e| e.as_str()))
+        .unwrap_or("上游返回错误");
+    Some(format!("上游在流中返回错误: {msg}"))
+}
+
+/// 逐行扫描流文本，识别带内错误。跨 chunk 的半行留到下一次。
+#[derive(Default)]
+struct InbandErrorScanner {
+    pending: String,
+}
+
+impl InbandErrorScanner {
+    fn feed(&mut self, text: &str) -> Option<String> {
+        self.pending.push_str(text);
+        let mut found = None;
+        while let Some(nl) = self.pending.find('\n') {
+            let line = self.pending[..nl].to_string();
+            self.pending.drain(..=nl);
+            if found.is_none() {
+                found = find_inband_error(&line);
+            }
+        }
+        // 上游一直不发换行时防止无限增长
+        if self.pending.len() > 64 * 1024 {
+            self.pending.clear();
+        }
+        found
+    }
+}
+
+/// 流在放行后失败时发给客户端的错误事件。
+///
+/// 刻意不发正常的结束事件（`message_stop` / `[DONE]`）—— 那会让客户端
+/// 把一份被截断的回答当成完整的。
+fn stream_error_event(proto: Protocol, msg: &str) -> String {
+    match proto {
+        Protocol::Anthropic => format!(
+            "event: error\ndata: {}\n\n",
+            json!({"type": "error", "error": {"type": "api_error", "message": msg}})
+        ),
+        Protocol::Gemini => format!(
+            "data: {}\n\n",
+            json!({"error": {"code": 502, "message": msg, "status": "UNAVAILABLE"}})
+        ),
+        _ => format!(
+            "data: {}\n\n",
+            json!({"error": {"message": msg, "type": "upstream_error", "code": "upstream_stream_failed"}})
+        ),
+    }
 }
 
 struct StreamContext {
@@ -918,18 +1466,29 @@ struct StreamContext {
     capture_payload: bool,
     captured_req_body: Option<String>,
     guard_warn_note: Option<String>,
+    plan: RoutePlan,
+    attempt_idx: usize,
 }
 
 fn handle_streaming_response(
     state: GatewayAppState,
-    upstream_resp: reqwest::Response,
+    primed: PrimedStream,
     ctx: StreamContext,
 ) -> Response {
-    let status = upstream_resp.status();
+    let status = primed.status;
     let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(32);
 
     tokio::spawn(async move {
-        let mut byte_stream = upstream_resp.bytes_stream();
+        let PrimedStream {
+            buffered,
+            stream,
+            ..
+        } = primed;
+        let mut byte_stream = stream;
+        let mut replay = buffered.into_iter();
+        let mut scanner = InbandErrorScanner::default();
+        let mut sent_any = false;
+        let mut failure: Option<String> = None;
         let mut ttft_ms: Option<i64> = None;
         let mut raw_sse_buf = String::new();
         let mut line_pending = String::new();
@@ -960,9 +1519,17 @@ fn handle_streaming_response(
             None
         };
 
-        while let Some(chunk_res) = byte_stream.next().await {
-            let Ok(chunk) = chunk_res else {
-                break;
+        'outer: loop {
+            let chunk = match replay.next() {
+                Some(c) => c,
+                None => match byte_stream.next().await {
+                    Some(Ok(c)) => c,
+                    Some(Err(e)) => {
+                        failure = Some(format!("上游流中断: {e}"));
+                        break;
+                    }
+                    None => break,
+                },
             };
             if chunk.is_empty() {
                 continue;
@@ -972,6 +1539,11 @@ fn handle_streaming_response(
             }
 
             let text = String::from_utf8_lossy(&chunk);
+            // 放行之后仍要看带内错误：上游 HTTP 200 但流里吐了 error 事件
+            if let Some(reason) = scanner.feed(&text) {
+                failure = Some(reason);
+                break;
+            }
             if ctx.translated {
                 line_pending.push_str(&text);
                 while let Some(nl) = line_pending.find('\n') {
@@ -1000,8 +1572,9 @@ fn handle_streaming_response(
                             captured_resp.push_str(&emitted);
                         }
                         if tx.send(Ok(Bytes::from(emitted))).await.is_err() {
-                            break;
+                            break 'outer;
                         }
+                        sent_any = true;
                     }
                 }
             } else {
@@ -1011,13 +1584,22 @@ fn handle_streaming_response(
                     captured_resp.push_str(&text);
                 }
                 if tx.send(Ok(chunk)).await.is_err() {
-                    break;
+                    break 'outer;
                 }
+                sent_any = true;
             }
         }
 
-        // 流结束收尾（flush 转换器尾部事件）
-        if let Some(gst) = gem_to_oai.as_mut() {
+        if let Some(reason) = failure.as_deref() {
+            // 流在放行之后失败：已经不能换人，也绝不发正常的结束事件 ——
+            // 那会让客户端以为回答是完整的。
+            let ev = stream_error_event(ctx.client_proto, reason);
+            if ctx.capture_payload && captured_resp.len() < 65_536 {
+                captured_resp.push_str(&ev);
+            }
+            let _ = tx.send(Ok(Bytes::from(ev))).await;
+        } else if let Some(gst) = gem_to_oai.as_mut() {
+            // 流结束收尾（flush 转换器尾部事件）
             let oai_tail = gst.finish();
             let final_tail = if let Some(ast) = oai_to_ant.as_mut() {
                 let mut ant_out = String::new();
@@ -1063,6 +1645,14 @@ fn handle_streaming_response(
             parse_usage_from_sse(ctx.upstream_proto, &raw_sse_buf)
         };
 
+        // 会话亲和：流正常结束才记「这个对话由这个渠道回答了」；
+        // 放行之后才失败的（已经不能换人）不记 —— Agent 的重试按路由走，不回到刚失败的那个渠道。
+        if failure.is_none() {
+            remember_conversation(&state, &ctx.plan, ctx.target.channel_id, &usage);
+        } else {
+            forget_conversation(&state, &ctx.plan, ctx.target.channel_id);
+        }
+
         let total_ms = ctx.started_at.elapsed().as_millis() as i64;
         let conn = state.conn.lock().unwrap_or_else(|e| e.into_inner());
         let cost_usd = record_usage_and_estimate(
@@ -1077,6 +1667,8 @@ fn handle_streaming_response(
             &ctx.recorded_at,
             ctx.translated,
         );
+        // 流已经由这个渠道放行：即使后来中断，也是它答的（错误信息里另行说明）
+        let answered = Some(&ctx.target);
         let _ = store::insert_request_log(
             &conn,
             &NewProxyLog {
@@ -1091,7 +1683,7 @@ fn handle_streaming_response(
                 channel_name: Some(ctx.target.channel_name.clone()),
                 requested_model: ctx.requested_model,
                 actual_model: usage.model.or(ctx.actual_model),
-                status_code: status.as_u16() as i64,
+                status_code: if failure.is_some() { 502 } else { status.as_u16() as i64 },
                 is_stream: true,
                 ttft_ms,
                 total_ms,
@@ -1099,8 +1691,19 @@ fn handle_streaming_response(
                 completion_tokens: usage.completion_tokens,
                 cached_tokens: usage.cached_tokens,
                 cost_usd,
-                error_message: ctx.guard_warn_note,
+                error_message: failure
+                    .clone()
+                    .map(|r| {
+                        if sent_any {
+                            format!("{r}（已向客户端发出部分内容）")
+                        } else {
+                            r
+                        }
+                    })
+                    .or(ctx.guard_warn_note),
                 failover_trace: ctx.failover_trace,
+                route_code: Some(ctx.plan.how.code().to_string()),
+                route_reason: Some(route_reason(&ctx.plan, answered, ctx.attempt_idx)),
                 req_body: ctx.captured_req_body,
                 resp_body: if ctx.capture_payload {
                     Some(captured_resp)
@@ -1363,6 +1966,8 @@ fn log_rejected_request(
     status_code: i64,
     total_ms: i64,
     reason: &str,
+    route_code: Option<&str>,
+    route_reason: Option<&str>,
 ) {
     let _ = store::insert_request_log(
         conn,
@@ -1378,6 +1983,8 @@ fn log_rejected_request(
             status_code,
             total_ms,
             error_message: Some(reason.to_string()),
+            route_code: route_code.map(|s| s.to_string()),
+            route_reason: route_reason.map(|s| s.to_string()),
             ..Default::default()
         },
     );

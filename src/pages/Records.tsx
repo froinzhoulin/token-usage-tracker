@@ -545,6 +545,7 @@ export default function Records() {
                     <td>
                       <input
                         type="number"
+                        min={0}
                         defaultValue={r.prompt_tokens ?? ''}
                         onChange={(e) =>
                           setDraft({
@@ -557,6 +558,7 @@ export default function Records() {
                     <td>
                       <input
                         type="number"
+                        min={0}
                         defaultValue={r.completion_tokens ?? ''}
                         onChange={(e) =>
                           setDraft({
@@ -569,6 +571,7 @@ export default function Records() {
                     <td>
                       <input
                         type="number"
+                        min={0}
                         defaultValue={r.cached_tokens ?? ''}
                         onChange={(e) =>
                           setDraft({
@@ -582,6 +585,7 @@ export default function Records() {
                     <td className="num">
                       <input
                         type="number"
+                        min={0}
                         step="0.0001"
                         defaultValue={r.cost_usd ?? ''}
                         onChange={(e) => {

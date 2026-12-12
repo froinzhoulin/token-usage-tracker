@@ -72,6 +72,7 @@ import {
   costNumber,
   daysAgoLocal,
   displayCost,
+  escapeHtml,
   fmtClock,
   fmtCostNumber,
   fmtDate,
@@ -800,7 +801,7 @@ export default function Dashboard({
         trigger: 'item',
         formatter: (p: unknown) => {
           const item = p as { name?: string; value?: number; percent?: number }
-          return `<strong>${item.name ?? ''}</strong><br/>${fmtTokens(item.value ?? 0)} (${item.percent ?? 0}%)`
+          return `<strong>${escapeHtml(item.name ?? '')}</strong><br/>${fmtTokens(item.value ?? 0)} (${item.percent ?? 0}%)`
         },
       },
       legend: { bottom: 0, textStyle: { color: chartTextColor, fontSize: 12 }, itemWidth: 10, itemHeight: 10 },
@@ -891,7 +892,7 @@ export default function Dashboard({
               : distMetric === 'calls'
                 ? `${item.value ?? 0} 次`
                 : fmtTokens(item.value ?? 0)
-          return `<strong>${full}</strong><br/>${formatted} (${item.percent ?? 0}%)`
+          return `<strong>${escapeHtml(full)}</strong><br/>${formatted} (${item.percent ?? 0}%)`
         },
       },
       legend: {

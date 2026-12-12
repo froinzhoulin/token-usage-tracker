@@ -218,11 +218,24 @@ fn parse_field(rec: &mut NewRecord, target: &str, value: &str) -> Result<(), Str
 }
 
 fn parse_i64(v: &str) -> Result<i64, String> {
-    v.parse::<i64>()
-        .map_err(|_| format!("数值格式非法: '{v}'"))
+    let n = v
+        .parse::<i64>()
+        .map_err(|_| format!("数值格式非法: '{v}'"))?;
+    if n < 0 {
+        return Err(format!("数值不能为负数: '{v}'"));
+    }
+    Ok(n)
 }
 
 fn parse_f64(v: &str) -> Result<f64, String> {
-    v.parse::<f64>()
-        .map_err(|_| format!("金额格式非法: '{v}'"))
+    let n = v
+        .parse::<f64>()
+        .map_err(|_| format!("金额格式非法: '{v}'"))?;
+    if !n.is_finite() {
+        return Err(format!("金额必须是有限数值: '{v}'"));
+    }
+    if n < 0.0 {
+        return Err(format!("金额不能为负数: '{v}'"));
+    }
+    Ok(n)
 }

@@ -1,6 +1,8 @@
-use rusqlite::Connection;
-use std::path::PathBuf;
+use rusqlite::backup::Backup;
+use rusqlite::{Connection, OpenFlags};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use crate::domain::price;
 
@@ -36,7 +38,7 @@ pub fn open(path: &std::path::Path) -> rusqlite::Result<Connection> {
 }
 
 /// 当前 schema 版本。每次结构变更 +1，并在 migrate 中追加增量脚本。
-const SCHEMA_VERSION: u32 = 7;
+pub const SCHEMA_VERSION: u32 = 9;
 
 /// 执行增量迁移并 seed 内置价格库。返回迁移后的版本号。
 pub fn migrate(conn: &Connection) -> rusqlite::Result<u32> {
@@ -320,6 +322,48 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<u32> {
         }
     }
 
+    if current < 8 {
+        // v2.4: 路由组 —— 若干「渠道 + 模型」的有序集合，Agent 只需填组名
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS proxy_group (
+                id          INTEGER PRIMARY KEY,
+                name        TEXT NOT NULL,
+                slug        TEXT UNIQUE NOT NULL,
+                description TEXT,
+                enabled     INTEGER NOT NULL DEFAULT 1,
+                created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
+             );
+             CREATE TABLE IF NOT EXISTS proxy_group_member (
+                id         INTEGER PRIMARY KEY,
+                group_id   INTEGER NOT NULL REFERENCES proxy_group(id) ON DELETE CASCADE,
+                channel_id INTEGER NOT NULL REFERENCES proxy_channel(id) ON DELETE CASCADE,
+                model      TEXT NOT NULL,
+                position   INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX IF NOT EXISTS idx_proxy_group_member
+                ON proxy_group_member(group_id, position, id);",
+        )?;
+    }
+
+    if current < 9 {
+        // v2.4: 会话亲和（对话留在回答过它的渠道上）+ 请求日志的「选路原因」
+        for col in ["route_code", "route_reason"] {
+            let has_col: bool = conn
+                .prepare("PRAGMA table_info(proxy_request_log)")?
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .any(|name| name == col);
+            if !has_col {
+                conn.execute(
+                    &format!("ALTER TABLE proxy_request_log ADD COLUMN {col} TEXT"),
+                    [],
+                )?;
+            }
+        }
+        crate::gateway::affinity::migrate(conn)?;
+    }
+
     // seed 内置厂商/模型/价格(幂等: 仅当 provider 表为空)
     price::seed_builtin(conn)?;
 
@@ -364,6 +408,110 @@ fn seed_settings(conn: &Connection) -> rusqlite::Result<()> {
 /// 返回当前 user_version（只读，供诊断）。
 pub fn version(conn: &Connection) -> rusqlite::Result<u32> {
     conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+}
+
+// ---------------- 备份 / 恢复 ----------------
+//
+// 应用库以 WAL 模式运行（见 `open`），已提交但未 checkpoint 的事务只存在于
+// `tracker.db-wal` 中。因此：
+//   - 备份必须走 SQLite 的在线备份 API（它会读 WAL），不能用 `fs::copy` 只拷主文件；
+//   - 恢复不能用 `fs::copy` 覆盖正在打开的库文件 —— 旧 `-wal` 帧会被重放到新文件上，
+//     读到新旧混合的数据。改为把备份内容写回活连接，WAL 交给 SQLite 处理。
+
+/// 备份到 `dest`。先写同目录临时文件再原子改名，避免留下写了一半的备份。
+/// 调用方需持有应用库连接锁（备份期间连接不可被关闭）。
+pub fn backup_to(conn: &Connection, dest: &Path) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建备份目录失败: {e}"))?;
+        }
+    }
+    let file_name = dest
+        .file_name()
+        .ok_or_else(|| "备份路径缺少文件名".to_string())?;
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(file_name);
+    tmp_name.push(format!(".tmp{}", std::process::id()));
+    let tmp = dest.with_file_name(tmp_name);
+
+    // 临时库不使用 WAL：单文件交付，不给备份再带一对 -wal/-shm。
+    let result = (|| -> rusqlite::Result<()> {
+        let mut dst = Connection::open(&tmp)?;
+        let backup = Backup::new(conn, &mut dst)?;
+        backup.run_to_completion(200, Duration::from_millis(0), None)?;
+        drop(backup);
+        dst.pragma_update(None, "journal_mode", "DELETE")?;
+        dst.close().map_err(|(_, e)| e)?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("备份失败: {e}"));
+    }
+
+    // Windows 上 rename 不会覆盖已存在的目标，先移除旧的。
+    if dest.exists() {
+        std::fs::remove_file(dest).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("覆盖旧备份失败: {e}")
+        })?;
+    }
+    std::fs::rename(&tmp, dest).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("写入备份失败: {e}")
+    })?;
+    Ok(())
+}
+
+/// 校验备份文件：必须是可读的 SQLite、含 `usage_record` 表、且 schema 版本不高于当前程序。
+/// 只读打开，不修改备份文件本身。
+pub fn validate_backup(path: &Path) -> Result<u32, String> {
+    let probe = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| format!("备份文件无法打开: {e}"))?;
+    let has: i64 = probe
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='usage_record'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("备份文件不是有效的 Token Tracker 数据库: {e}"))?;
+    if has == 0 {
+        return Err("备份文件中不存在 usage_record 表".to_string());
+    }
+    let ver = version(&probe).map_err(|e| format!("读取备份 schema 版本失败: {e}"))?;
+    if ver > SCHEMA_VERSION {
+        return Err(format!(
+            "备份来自更新的版本（schema v{ver}，当前程序支持到 v{SCHEMA_VERSION}），请先升级应用再恢复"
+        ));
+    }
+    Ok(ver)
+}
+
+/// 从备份恢复：把备份文件的内容整体写回**活连接**。
+///
+/// 不做文件替换 —— 网关与所有 watcher 共享同一个 `Arc<Mutex<Connection>>`，
+/// 关不掉连接；而 SQLite 的备份 API 可以在持锁期间整库覆写，WAL 由 SQLite 自己处理，
+/// 不会像 `fs::copy` 那样把旧 `-wal` 帧重放到新文件上。
+///
+/// 调用方需持有应用库连接锁（恢复期间不得有其它写入）。
+pub fn restore_into(conn: &mut Connection, src: &Path) -> Result<u32, String> {
+    let ver = validate_backup(src)?;
+    // 备份是单文件库（backup_to 已切回 DELETE 日志模式），不会带 -wal。
+    let from = Connection::open_with_flags(
+        src,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("备份文件无法打开: {e}"))?;
+    {
+        let backup = Backup::new(&from, conn).map_err(|e| format!("恢复失败: {e}"))?;
+        backup
+            .run_to_completion(200, Duration::from_millis(0), None)
+            .map_err(|e| format!("恢复失败: {e}"))?;
+    }
+    drop(from);
+    // 备份可能来自旧版本，补跑迁移。
+    migrate(conn).map_err(|e| format!("恢复后迁移失败: {e}"))?;
+    Ok(ver)
 }
 
 #[cfg(test)]
@@ -413,5 +561,139 @@ mod tests {
             )
             .unwrap();
         assert_eq!(good.as_deref(), Some("deepseek"), "其它来源不应被误伤");
+    }
+
+    fn insert_row(conn: &Connection, rid: &str, tokens: i64) {
+        conn.execute(
+            "INSERT INTO usage_record(recorded_at, source, model_name, request_id, prompt_tokens)
+             VALUES('2026-09-10T00:00:00.000Z','manual','deepseek-v4-flash',?1,?2)",
+            rusqlite::params![rid, tokens],
+        )
+        .unwrap();
+    }
+
+    /// 备份必须包含 WAL 中尚未 checkpoint 的提交。
+    /// 回归的旧实现是 fs::copy 主文件，会丢掉这部分。
+    #[test]
+    fn backup_includes_uncommitted_wal_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("tracker.db");
+        let dest = dir.path().join("backup.db");
+
+        let conn = open(&live).unwrap();
+        migrate(&conn).unwrap();
+        insert_row(&conn, "r1", 100);
+        conn.pragma_update(None, "wal_checkpoint", "TRUNCATE").unwrap();
+        // checkpoint 之后的新提交只存在于 -wal
+        insert_row(&conn, "r2", 200);
+
+        backup_to(&conn, &dest).unwrap();
+        drop(conn);
+
+        let b = Connection::open(&dest).unwrap();
+        let n: i64 = b
+            .query_row("SELECT COUNT(*) FROM usage_record", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 2, "备份应包含 WAL 中未 checkpoint 的记录");
+        let tokens: i64 = b
+            .query_row(
+                "SELECT prompt_tokens FROM usage_record WHERE request_id='r2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tokens, 200);
+    }
+
+    /// 备份是单文件，不带 -wal/-shm，且不依赖 WAL 模式即可读取。
+    #[test]
+    fn backup_is_single_file_and_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("tracker.db");
+        let dest = dir.path().join("backup.db");
+
+        let conn = open(&live).unwrap();
+        migrate(&conn).unwrap();
+        insert_row(&conn, "r1", 100);
+        backup_to(&conn, &dest).unwrap();
+        drop(conn);
+
+        assert!(dest.is_file());
+        assert!(!dir.path().join("backup.db-wal").exists(), "备份不应带 -wal");
+        assert!(!dir.path().join("backup.db-shm").exists(), "备份不应带 -shm");
+        assert!(!dir.path().join(format!(".backup.db.tmp{}", std::process::id())).exists());
+    }
+
+    /// 恢复必须整库替换，而不是与当前数据合并。
+    #[test]
+    fn restore_replaces_whole_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("tracker.db");
+        let dest = dir.path().join("backup.db");
+
+        let mut conn = open(&live).unwrap();
+        migrate(&conn).unwrap();
+        insert_row(&conn, "old-1", 100);
+        insert_row(&conn, "old-2", 200);
+        backup_to(&conn, &dest).unwrap();
+        // 备份之后又写入了新数据
+        insert_row(&conn, "after-backup", 300);
+
+        restore_into(&mut conn, &dest).unwrap();
+
+        let ids: Vec<String> = conn
+            .prepare("SELECT request_id FROM usage_record ORDER BY request_id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(ids, vec!["old-1", "old-2"], "恢复后应只剩备份时的数据");
+    }
+
+    /// 恢复后旧连接仍可用（写回活连接，而非替换文件）。
+    #[test]
+    fn restore_keeps_live_connection_usable() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("tracker.db");
+        let dest = dir.path().join("backup.db");
+
+        let mut conn = open(&live).unwrap();
+        migrate(&conn).unwrap();
+        insert_row(&conn, "r1", 100);
+        backup_to(&conn, &dest).unwrap();
+
+        restore_into(&mut conn, &dest).unwrap();
+        // 恢复后继续写入应成功
+        insert_row(&conn, "r2", 200);
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM usage_record", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn validate_rejects_non_tracker_sqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("other.db");
+        let c = Connection::open(&other).unwrap();
+        c.execute("CREATE TABLE unrelated(x INTEGER)", []).unwrap();
+        c.close().unwrap();
+
+        let err = validate_backup(&other).unwrap_err();
+        assert!(err.contains("usage_record"), "got: {err}");
+    }
+
+    #[test]
+    fn validate_rejects_newer_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("newer.db");
+        let c = open(&p).unwrap();
+        migrate(&c).unwrap();
+        c.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
+        c.close().unwrap();
+
+        let err = validate_backup(&p).unwrap_err();
+        assert!(err.contains("更新的版本"), "got: {err}");
     }
 }

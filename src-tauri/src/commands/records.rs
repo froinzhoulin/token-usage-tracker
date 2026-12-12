@@ -34,6 +34,14 @@ pub fn list_records(db: State<'_, Db>, q: PageQuery) -> Result<PageResult, Strin
 /// 手动录入一条
 #[tauri::command]
 pub fn add_record(db: State<'_, Db>, rec: NewRecord) -> Result<i64, String> {
+    if let Some(msg) = records::validate_numbers(
+        rec.prompt_tokens,
+        rec.completion_tokens,
+        rec.cached_tokens,
+        rec.cost_usd,
+    ) {
+        return Err(msg);
+    }
     let conn = db.lock().map_err(|e| e.to_string())?;
     records::insert(&conn, &rec, None)
         .map_err(|e| e.to_string())?
@@ -42,6 +50,14 @@ pub fn add_record(db: State<'_, Db>, rec: NewRecord) -> Result<i64, String> {
 
 #[tauri::command]
 pub fn update_record(db: State<'_, Db>, id: i64, patch: RecordPatch) -> Result<bool, String> {
+    if let Some(msg) = records::validate_numbers(
+        patch.prompt_tokens,
+        patch.completion_tokens,
+        patch.cached_tokens,
+        patch.cost_usd,
+    ) {
+        return Err(msg);
+    }
     let conn = db.lock().map_err(|e| e.to_string())?;
     records::update(&conn, id, &patch).map_err(|e| e.to_string())
 }

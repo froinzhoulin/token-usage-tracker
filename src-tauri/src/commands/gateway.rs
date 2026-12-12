@@ -5,8 +5,8 @@ use tauri::State;
 use crate::db::Db;
 use crate::gateway::store::{
     self, ChannelHealthStat, CreatedVirtualKey, GatewayConfig, GatewayMetrics, ProxyChannel,
-    ProxyChannelInput, ProxyRequestLog, ProxyRoute, ProxyRouteInput, ProxyVirtualKey,
-    ProxyVirtualKeyInput,
+    ProxyChannelInput, ProxyGroup, ProxyGroupInput, ProxyRequestLog, ProxyRoute, ProxyRouteInput,
+    ProxyVirtualKey, ProxyVirtualKeyInput,
 };
 use crate::gateway::{ChannelBalanceResult, ChannelPingResult, GatewayManager, GatewayStatus};
 
@@ -114,6 +114,35 @@ pub fn gateway_upsert_route(
 pub fn gateway_delete_route(db: State<'_, Db>, id: i64) -> Result<(), String> {
     let conn = db.lock().map_err(|e| e.to_string())?;
     store::delete_route(&conn, id)
+}
+
+// --- 路由组 ---
+
+#[tauri::command]
+pub fn gateway_list_groups(db: State<'_, Db>) -> Result<Vec<ProxyGroup>, String> {
+    let conn = db.lock().map_err(|e| e.to_string())?;
+    store::list_groups(&conn)
+}
+
+#[tauri::command]
+pub fn gateway_upsert_group(db: State<'_, Db>, input: ProxyGroupInput) -> Result<ProxyGroup, String> {
+    let conn = db.lock().map_err(|e| e.to_string())?;
+    store::upsert_group(&conn, input)
+}
+
+#[tauri::command]
+pub fn gateway_delete_group(db: State<'_, Db>, id: i64) -> Result<(), String> {
+    let conn = db.lock().map_err(|e| e.to_string())?;
+    store::delete_group(&conn, id)
+}
+
+/// 只拉取上游模型列表，不写库 —— 供「导入模型」界面勾选用。
+#[tauri::command]
+pub async fn gateway_fetch_channel_models(
+    gw: State<'_, GatewayManager>,
+    id: i64,
+) -> Result<ChannelPingResult, String> {
+    gw.fetch_channel_models_async(id).await
 }
 
 // --- 虚拟 Key ---

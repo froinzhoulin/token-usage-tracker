@@ -567,9 +567,15 @@ export const syncPricesFromUrl = (url: string): Promise<number> =>
 
 export interface AgentConfigStatus {
   target: string
+  label: string
   path: string
   exists: boolean
   has_backup: boolean
+  /** 当前配置里的模型名（未接入网关时为空） */
+  model: string | null
+  /** 当前 Base URL 是否指向本机网关 */
+  connected: boolean
+  base_url: string | null
 }
 
 export interface AgentApplyInput {
@@ -597,6 +603,10 @@ export const agentApplyConfig = (input: AgentApplyInput): Promise<AgentApplyResu
 export const agentRollbackConfig = (target: string): Promise<string> =>
   call('agent_rollback_config', { target }, () => 'preview mode')
 
+/** 只改模型，不动 Key 与 Base URL —— 用于「点一下就换模型」 */
+export const agentSetModel = (target: string, model: string): Promise<string> =>
+  call('agent_set_model', { target, model }, () => 'preview mode')
+
 export const previewCsv = (path: string, limit = 15): Promise<CsvPreview> =>
   call('preview_csv', { path, limit }, () => ({
     headers: [],
@@ -609,7 +619,9 @@ export const importCsv = (
   mapping: ColumnMapping,
   file_name: string,
 ): Promise<ImportResult> =>
-  call('import_csv', { path, mapping, file_name }, () => ({
+  // Tauri 命令默认按 camelCase 取参(见 tauri-macros ArgumentCase::Camel),
+  // 后端形参 file_name 对应的 key 是 fileName, 传 snake_case 会报 missing required key。
+  call('import_csv', { path, mapping, fileName: file_name }, () => ({
     total_rows: 0,
     ok_rows: 0,
     failed_rows: 0,
@@ -635,10 +647,10 @@ export const writeBinaryFile = (path: string, bytes: number[]): Promise<void> =>
   call('write_binary_file', { path, bytes }, () => undefined)
 
 export const backupDb = (dest: string): Promise<void> =>
-  call('backup_db', { dest_path: dest }, () => undefined)
+  call('backup_db', { destPath: dest }, () => undefined)
 
 export const restoreDb = (src: string): Promise<number> =>
-  call('restore_db', { src_path: src }, () => 0)
+  call('restore_db', { srcPath: src }, () => 0)
 
 // ---------------- 文件对话框封装 ----------------
 
@@ -799,6 +811,40 @@ export interface ProxyRoute {
   updated_at: string
 }
 
+export interface GroupMember {
+  id: number
+  group_id: number
+  channel_id: number
+  channel_name: string
+  model: string
+  position: number
+}
+
+export interface ProxyGroup {
+  id: number
+  name: string
+  slug: string
+  description: string | null
+  enabled: boolean
+  members: GroupMember[]
+  created_at: string
+  updated_at: string
+}
+
+export interface GroupMemberInput {
+  channel_id: number
+  model: string
+}
+
+export interface ProxyGroupInput {
+  id?: number | null
+  name: string
+  slug: string
+  description?: string | null
+  enabled?: boolean
+  members: GroupMemberInput[]
+}
+
 export interface ProxyRouteInput {
   id?: number | null
   name: string
@@ -885,6 +931,10 @@ export interface ProxyRequestLog {
   cost_usd: number | null
   error_message: string | null
   failover_trace: string[]
+  /** 选路来源：rule / group / prefix / builtin / auto / default / rejected */
+  route_code: string | null
+  /** 选路原因：怎么路由的、亲和有没有命中、实际由谁回答 */
+  route_reason: string | null
   req_body: string | null
   resp_body: string | null
 }
@@ -985,6 +1035,27 @@ export const gatewayUpsertRoute = (input: ProxyRouteInput): Promise<ProxyRoute> 
 
 export const gatewayDeleteRoute = (id: number): Promise<void> =>
   call('gateway_delete_route', { id }, () => undefined)
+
+export const gatewayListGroups = (): Promise<ProxyGroup[]> =>
+  call('gateway_list_groups', undefined, () => [])
+
+export const gatewayUpsertGroup = (input: ProxyGroupInput): Promise<ProxyGroup> =>
+  call('gateway_upsert_group', { input }, () => {
+    throw new Error('preview mode')
+  })
+
+export const gatewayDeleteGroup = (id: number): Promise<void> =>
+  call('gateway_delete_group', { id }, () => undefined)
+
+/** 只拉取上游模型列表，不写库 —— 供「导入模型」勾选用 */
+export const gatewayFetchChannelModels = (id: number): Promise<ChannelPingResult> =>
+  call('gateway_fetch_channel_models', { id }, () => ({
+    ok: false,
+    status_code: null,
+    latency_ms: 0,
+    message: '浏览器预览模式',
+    models: [],
+  }))
 
 export const gatewayListVirtualKeys = (): Promise<ProxyVirtualKey[]> =>
   call('gateway_list_virtual_keys', undefined, () => [])

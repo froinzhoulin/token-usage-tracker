@@ -3,7 +3,7 @@
 > 本地运行的 LLM Token 用量统计与分析桌面工具。
 > 自动检测 DeepSeek Harness / Claude Code / Codex / WorkBuddy / Hermes Agent / MiMo Code / ZCode / 豆包（Agent 编程模式 & 火山方舟）/ Antigravity / Qoder / Cursor / Trae 用量 · 本地透明代理采集 · 数据 100% 存本机，不上传任何东西。
 
-![Version](https://img.shields.io/badge/Version-v2.3.0-6366f1)
+![Version](https://img.shields.io/badge/Version-v2.4.0-6366f1)
 ![Tauri 2](https://img.shields.io/badge/Tauri-2.x-24C8D8?logo=tauri&logoColor=white)
 ![React 18](https://img.shields.io/badge/React-18-61DAFB?logo=react&logoColor=black)
 ![Rust](https://img.shields.io/badge/Rust-stable-DEA584?logo=rust&logoColor=white)
@@ -206,6 +206,14 @@ client = OpenAI(
 - 流式请求自动注入 `stream_options.include_usage=true`，打字机体验不受影响
 - 上游地址可在设置页一键切换预设（DeepSeek / 豆包·火山方舟 / Kimi / 智谱 GLM 等任何 OpenAI 兼容服务），保存后立即生效
 
+网关同时是一个本地路由器（详见侧边栏「网关」下的控制台）：
+
+- **多渠道与路由规则**：按路径前缀 / 模型精确名 / 模型通配符把请求分到不同上游渠道，可重写模型名，主渠道失败自动切备用
+- **路由组**：把若干「渠道 + 模型」组成一个有序的组，Agent 只需填 `group/<slug>` 作为模型名
+- **失败分类**：限流、配额耗尽、过载、超时才冷却并换渠道；`401/403` 只换 Key；`400/422` 与安全拒绝不冷却也不换渠道，上游的回应如实转告
+- **会话亲和**：按权重分流的路由下，同一段对话留在回答过它的渠道上，避免上游缓存失效后整段历史按全价重发
+- **选路原因**：每条请求在「实时流量」里都能看到它是怎么被路由的、为什么由这个渠道回答
+
 ### 13) HTTP 上报端点
 
 ```bash
@@ -222,7 +230,7 @@ curl -X POST http://127.0.0.1:8765/api/v1/usage \
 
 系统要求：Windows 10/11（含 WebView2 运行时）。
 
-1. 下载安装包 `Token Usage Tracker_2.3.0_x64-setup.exe`（或直接运行绿色版 `token-usage-tracker.exe`）
+1. 下载安装包 `Token Usage Tracker_2.4.0_x64-setup.exe`（或直接运行绿色版 `token-usage-tracker.exe`）
 2. 打开应用即可——本机存在 `~/.dsh`、`~/.claude/projects`、`~/.codex/sessions`、`~/.workbuddy/projects`、Hermes home、`mimocode.db` 或 ZCode `db.sqlite` 时自动检测即刻生效，到「看板」页等待数据点亮
 
 ### 从源码构建
@@ -241,7 +249,7 @@ npm run tauri build    # 产出安装包
 
 ```bash
 cd src-tauri
-cargo test --lib                                                        # 79 项单元测试（另 9 项手动真实数据测试）
+cargo test --lib                                                        # 182 项单元测试（另 9 项手动真实数据测试）
 cargo test --lib scan_real_codex_home -- --ignored --nocapture           # 用真实 ~/.codex 数据端到端核对(临时库, 不碰应用库)
 cargo test --lib scan_real_workbuddy_home -- --ignored --nocapture       # 同上, 针对 ~/.workbuddy
 cargo test --lib scan_real_hermes_home -- --ignored --nocapture          # 同上, 针对 Hermes state.db(主库 + profiles)
@@ -251,6 +259,7 @@ cargo test --lib scan_real_doubao_home -- --ignored --nocapture          # 同�
 cargo test --lib scan_real_antigravity_home -- --ignored --nocapture     # 同上, 针对 Antigravity transcript.jsonl
 cargo test --lib scan_real_qoder_home -- --ignored --nocapture           # 同上, 针对 Qoder ~/.qoder-cn JSONL / main.sqlite
 # 自定义目录: $env:HERMES_HOME="D:\...\data\hermes-home"; cargo test --lib scan_real_hermes_home -- --ignored --nocapture
+cargo test --test gateway_e2e                                           # 网关端到端：鉴权 / 路由 / 换 Key / 协议互转 / 失败分类 / 会话亲和
 cargo test --test integration                                           # 导入-统计-导出全链路
 cargo test --release --test integration perf_100k -- --ignored --nocapture   # 10 万行性能验收
 ```
@@ -261,7 +270,8 @@ cargo test --release --test integration perf_100k -- --ignored --nocapture   # 1
 token-usage-tracker/
 ├─ src/                     # React 前端（Raycast / Bento 微光毛玻璃风）
 │  ├─ api/client.ts         #   Tauri IPC 封装 + 类型镜像
-│  ├─ pages/                #   看板 / 集成中心 / 明细 / 设置
+│  ├─ pages/                #   看板 / 集成中心 / 明细 / 设置 / 网关控制台
+│  ├─ pages/gateway/        #   网关控制台各子视图（Agent / 网关 / 供应商 / 路由与路由组 / 虚拟 Key / 实时流量）
 │  ├─ components/           #   TitleBar / Chart / Sparkline / Drawer / ReportModal 等
 │  └─ utils/ styles/        #   主题光晕 / ECharts 毛玻璃样式 / 全局设计系统
 ├─ src-tauri/
@@ -270,6 +280,7 @@ token-usage-tracker/
 │  ├─ src/db/               # SQLite 连接与增量迁移(含 source_cursor 水位线表)
 │  ├─ src/collector.rs      # 127.0.0.1 HTTP 收集端点
 │  ├─ src/proxy.rs          # OpenAI 兼容透明代理
+│  ├─ src/gateway/          # 异步反向代理网关（server / router / classify / affinity / smooth / store / protocol）
 │  ├─ src/dsh_watcher.rs    # DSH 快照水位线检测
 │  ├─ src/claude_code_watcher.rs  # Claude Code jsonl 增量检测
 │  ├─ src/codex_watcher.rs  # Codex rollout token_count 增量检测
@@ -281,7 +292,7 @@ token-usage-tracker/
 │  ├─ src/antigravity_watcher.rs # Antigravity transcript.jsonl 增量检测
 │  ├─ src/ide_watchers.rs   # Qoder / Trae / Cursor 统一只读检测器
 │  ├─ src/watcher_support.rs # 本机 SQLite 检测器共用只读连接/指纹
-│  └─ tests/integration.rs  # 端到端集成测试
+│  └─ tests/                # gateway_e2e.rs（网关端到端）/ integration.rs（导入-统计-导出全链路）
 └─ scripts/                 # 图标生成等辅助脚本
 ```
 
@@ -307,6 +318,25 @@ token-usage-tracker/
 - 应用未运行期间的多次调用，只能补记每会话最后一次（快照仅含最近一次调用的用量）
 
 ## 更新日志
+
+### v2.4.0
+
+- 🚀 **网关路由对齐 [magpie](https://github.com/yetone/magpie) 的做法**（数据库迁移至 v9）：
+  - **路由组**：把若干「渠道 + 模型」组成一个有序的组，Agent 只需填 `group/<slug>` 作为模型名；不存在的组、已禁用的组明确失败，不会被通配规则悄悄兜住
+  - **失败分类**：不再把 `429` / `5xx` 一律冷却 30 秒。限流、配额耗尽、过载、超时、网络中断才冷却并换下一个候选；`401/403` 只在渠道内换 Key；`400/422` 与安全拒绝不冷却也不换渠道，上游的回应如实转告；上游没有这个模型时换候选但不冷却
+  - **冷却退避**：同一渠道连续失败按 1→2→5→10 倍退避（基础 60 秒，上游给了 `Retry-After` 就听它的），答上来一次才清零
+  - **会话亲和**：按权重分流的路由下，同一段对话留在回答过它的渠道上——上游缓存的是整段对话，换渠道意味着整段历史按全价重发。轮内必留；跨轮只在缓存值得留且还没冷时留；原渠道冷却或已不在候选里就不留；渠道答不上来时丢弃亲和
+  - **平滑加权轮询**：按权重分流从"随机抽签"改为平滑加权轮询，权重 3:1 的两个渠道稳定按 6:2 轮转，而不是只在长期平均上成立
+  - **失败开放**：排序策略只负责排序，结果不是候选的一个排列或策略 panic 时退回列表原序，每个候选仍然都会被尝试
+  - **组级总预算**：串行尝试候选的总预算 540 秒，耗尽时由网关返回 504 并说明是预算耗尽，不让客户端先超时
+  - **选路原因**：每条请求日志记录它是怎么路由的、亲和有没有命中、实际由谁回答；「实时流量」显示选路来源徽标与完整说明
+- 🤖 **Agent 只换模型**：新增 `agent_set_model`，只改 Agent 配置里的模型名，不动 Key 与 Base URL；已接入的 Agent 在「Agent」页点一下即可换模型
+- 🖥 **网关控制台重构**：按 Agent / 网关 / 供应商 / 路由与路由组 / 虚拟 Key / 实时流量六个子视图拆开，侧边栏分组导航
+- 🩹 **修复**：
+  - CSV 导入、数据库备份、数据库恢复此前完全不可用（Tauri 命令参数名大小写不匹配）
+  - 备份会丢 WAL 中未 checkpoint 的提交、恢复会破坏数据库：备份改用 SQLite 在线备份 API，恢复改为写回活连接，并校验 schema 版本
+  - 负数 Token 会触发 panic 并毒化全局数据库锁；已在手动录入、编辑、CSV 导入三条入口加校验
+  - 图表 tooltip 的 XSS：项目名 / 模型名来自 CSV 导入与上游 API，插值前统一转义
 
 ### v2.3.0
 
