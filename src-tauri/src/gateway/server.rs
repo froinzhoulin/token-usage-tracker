@@ -507,11 +507,7 @@ async fn handle_proxy_request(State(state): State<GatewayAppState>, req: Request
         if let Some(vk) = auth_ctx.virtual_key() {
             if !vk.allowed_models.is_empty() {
                 if let Some(ref m) = final_model {
-                    let permitted = vk
-                        .allowed_models
-                        .iter()
-                        .any(|pat| router::glob_match(pat, m));
-                    if !permitted {
+                    if !model_allowed(vk, Some(m)) {
                         let msg = format!(
                             "虚拟 Key「{}」未授权调用模型 {}（白名单: {}）",
                             vk.name,
@@ -568,7 +564,7 @@ async fn handle_proxy_request(State(state): State<GatewayAppState>, req: Request
 
     // 虚拟 Key 允许的渠道白名单过滤（候选取走后 route_plan 仍要留着记选路原因）
     let mut route_plan = route_plan;
-    let candidates: Vec<UpstreamTarget> = {
+    let mut candidates: Vec<UpstreamTarget> = {
         let all = std::mem::take(&mut route_plan.candidates);
         match auth_ctx.virtual_key() {
             Some(vk) if !vk.allowed_channel_ids.is_empty() => {
@@ -606,6 +602,35 @@ async fn handle_proxy_request(State(state): State<GatewayAppState>, req: Request
             _ => all,
         }
     };
+
+    // 保留对客户端模型名的限制，并对每个候选实际使用的模型执行同一白名单。
+    let model_restricted_key = auth_ctx
+        .virtual_key()
+        .filter(|key| !key.allowed_models.is_empty());
+    if let Some(vk) = model_restricted_key {
+        candidates.retain(|target| {
+            let model = route_plan.rewrite_for(target).or(requested_model.as_deref());
+            model_allowed(vk, model)
+        });
+        if candidates.is_empty() {
+            let msg = format!("虚拟 Key「{}」未授权调用当前路由的上游模型", vk.name);
+            let conn = state.conn.lock().unwrap_or_else(|e| e.into_inner());
+            log_rejected_request(
+                &conn,
+                &req_id,
+                &recorded_at,
+                Some(vk),
+                client_proto.as_str(),
+                requested_model.as_deref(),
+                403,
+                started_at.elapsed().as_millis() as i64,
+                &msg,
+                Some(route_plan.how.code()),
+                Some(&route_reason(&route_plan, None, 0)),
+            );
+            return json_error(StatusCode::FORBIDDEN, &msg);
+        }
+    }
 
     let captured_req_body = if cfg.capture_payload {
         Some(String::from_utf8_lossy(&body_bytes).to_string())
@@ -690,20 +715,36 @@ async fn handle_proxy_request(State(state): State<GatewayAppState>, req: Request
         }
 
         // 构造目标路径与请求体。组成员用自己的模型覆盖客户端请求的模型名。
-        let effective_rewrite = target
-            .model_override
-            .as_deref()
-            .or(ctx.plan.rewrite_model.as_deref());
-        let (upstream_path, out_body, actual_model, extra_query) = match prepare_upstream_payload(
+        let effective_rewrite = ctx.plan.rewrite_for(target);
+        let prepared = prepare_upstream_payload(
             ctx.client_proto,
             upstream_proto,
             &ctx.plan.effective_path,
             &body_bytes,
             effective_rewrite,
             ctx.requested_model.as_deref(),
-        ) {
+        )
+        .map_err(|error| (StatusCode::BAD_REQUEST, error))
+        .and_then(|prepared| {
+            if let Some(vk) = ctx
+                .auth_ctx
+                .virtual_key()
+                .filter(|key| !key.allowed_models.is_empty())
+            {
+                let (path, body, ..) = &prepared;
+                let (model, _) = inspect_request_meta(upstream_proto, path, body);
+                if !model_allowed(vk, model.as_deref()) {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        format!("虚拟 Key「{}」未授权调用当前路由的上游模型", vk.name),
+                    ));
+                }
+            }
+            Ok(prepared)
+        });
+        let (upstream_path, out_body, actual_model, extra_query) = match prepared {
             Ok(res) => res,
-            Err(e) => {
+            Err((status, e)) => {
                 let conn = state.conn.lock().unwrap_or_else(|e| e.into_inner());
                 log_rejected_request(
                     &conn,
@@ -712,13 +753,13 @@ async fn handle_proxy_request(State(state): State<GatewayAppState>, req: Request
                     ctx.auth_ctx.virtual_key(),
                     ctx.client_proto.as_str(),
                     ctx.requested_model.as_deref(),
-                    400,
+                    status.as_u16().into(),
                     started_at.elapsed().as_millis() as i64,
                     &e,
                     Some(ctx.plan.how.code()),
                     Some(&route_reason(&ctx.plan, None, attempt_idx)),
                 );
-                return json_error(StatusCode::BAD_REQUEST, &e);
+                return json_error(status, &e);
             }
         };
 
@@ -1723,6 +1764,14 @@ fn handle_streaming_response(
         .body(Body::from_stream(stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     with_cors(resp)
+}
+
+fn model_allowed(key: &store::ProxyVirtualKey, model: Option<&str>) -> bool {
+    model.is_some_and(|model| {
+        key.allowed_models
+            .iter()
+            .any(|pattern| router::glob_match(pattern, model))
+    })
 }
 
 fn prepare_upstream_payload(

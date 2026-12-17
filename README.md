@@ -3,7 +3,7 @@
 > 本地运行的 LLM Token 用量统计与分析桌面工具。
 > 自动检测 DeepSeek Harness / Claude Code / Codex / WorkBuddy / Hermes Agent / MiMo Code / ZCode / 豆包（Agent 编程模式 & 火山方舟）/ Antigravity / Qoder / Cursor / Trae 用量 · 本地透明代理采集 · 数据 100% 存本机，不上传任何东西。
 
-![Version](https://img.shields.io/badge/Version-v2.4.0-6366f1)
+![Version](https://img.shields.io/badge/Version-v2.4.1-6366f1)
 ![Tauri 2](https://img.shields.io/badge/Tauri-2.x-24C8D8?logo=tauri&logoColor=white)
 ![React 18](https://img.shields.io/badge/React-18-61DAFB?logo=react&logoColor=black)
 ![Rust](https://img.shields.io/badge/Rust-stable-DEA584?logo=rust&logoColor=white)
@@ -230,7 +230,7 @@ curl -X POST http://127.0.0.1:8765/api/v1/usage \
 
 系统要求：Windows 10/11（含 WebView2 运行时）。
 
-1. 下载安装包 `Token Usage Tracker_2.4.0_x64-setup.exe`（或直接运行绿色版 `token-usage-tracker.exe`）
+1. 下载安装包 `Token Usage Tracker_2.4.1_x64-setup.exe`（或直接运行绿色版 `token-usage-tracker.exe`）
 2. 打开应用即可——本机存在 `~/.dsh`、`~/.claude/projects`、`~/.codex/sessions`、`~/.workbuddy/projects`、Hermes home、`mimocode.db` 或 ZCode `db.sqlite` 时自动检测即刻生效，到「看板」页等待数据点亮
 
 ### 从源码构建

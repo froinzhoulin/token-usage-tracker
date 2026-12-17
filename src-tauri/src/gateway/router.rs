@@ -189,6 +189,10 @@ pub struct RoutePlan {
 }
 
 impl RoutePlan {
+    pub fn rewrite_for<'a>(&'a self, target: &'a UpstreamTarget) -> Option<&'a str> {
+        target.model_override.as_deref().or(self.rewrite_model.as_deref())
+    }
+
     fn new(
         effective_path: String,
         rewrite_model: Option<String>,

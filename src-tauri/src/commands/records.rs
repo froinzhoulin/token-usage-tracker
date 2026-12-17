@@ -51,10 +51,10 @@ pub fn add_record(db: State<'_, Db>, rec: NewRecord) -> Result<i64, String> {
 #[tauri::command]
 pub fn update_record(db: State<'_, Db>, id: i64, patch: RecordPatch) -> Result<bool, String> {
     if let Some(msg) = records::validate_numbers(
-        patch.prompt_tokens,
-        patch.completion_tokens,
-        patch.cached_tokens,
-        patch.cost_usd,
+        patch.prompt_tokens.flatten(),
+        patch.completion_tokens.flatten(),
+        patch.cached_tokens.flatten(),
+        patch.cost_usd.flatten(),
     ) {
         return Err(msg);
     }

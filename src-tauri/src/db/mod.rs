@@ -1,5 +1,6 @@
 use rusqlite::backup::Backup;
 use rusqlite::{Connection, OpenFlags};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -421,21 +422,28 @@ pub fn version(conn: &Connection) -> rusqlite::Result<u32> {
 /// 备份到 `dest`。先写同目录临时文件再原子改名，避免留下写了一半的备份。
 /// 调用方需持有应用库连接锁（备份期间连接不可被关闭）。
 pub fn backup_to(conn: &Connection, dest: &Path) -> Result<(), String> {
-    if let Some(parent) = dest.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("创建备份目录失败: {e}"))?;
+    if dest.file_name().is_none() {
+        return Err("备份路径缺少文件名".to_string());
+    }
+    if let Ok(target) = dest.canonicalize() {
+        let live = conn.path().and_then(|path| Path::new(path).canonicalize().ok());
+        if live.as_ref() == Some(&target) {
+            return Err("备份路径不能指向正在使用的数据库".to_string());
         }
     }
-    let file_name = dest
-        .file_name()
-        .ok_or_else(|| "备份路径缺少文件名".to_string())?;
-    let mut tmp_name = std::ffi::OsString::from(".");
-    tmp_name.push(file_name);
-    tmp_name.push(format!(".tmp{}", std::process::id()));
-    let tmp = dest.with_file_name(tmp_name);
+    let parent = dest
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| format!("创建备份目录失败: {e}"))?;
+    let tmp = tempfile::Builder::new()
+        .prefix(".tracker-backup-")
+        .tempfile_in(parent)
+        .map_err(|e| format!("创建临时备份失败: {e}"))?
+        .into_temp_path();
 
     // 临时库不使用 WAL：单文件交付，不给备份再带一对 -wal/-shm。
-    let result = (|| -> rusqlite::Result<()> {
+    (|| -> rusqlite::Result<()> {
         let mut dst = Connection::open(&tmp)?;
         let backup = Backup::new(conn, &mut dst)?;
         backup.run_to_completion(200, Duration::from_millis(0), None)?;
@@ -443,24 +451,10 @@ pub fn backup_to(conn: &Connection, dest: &Path) -> Result<(), String> {
         dst.pragma_update(None, "journal_mode", "DELETE")?;
         dst.close().map_err(|(_, e)| e)?;
         Ok(())
-    })();
-    if let Err(e) = result {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("备份失败: {e}"));
-    }
+    })()
+    .map_err(|e| format!("备份失败: {e}"))?;
 
-    // Windows 上 rename 不会覆盖已存在的目标，先移除旧的。
-    if dest.exists() {
-        std::fs::remove_file(dest).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("覆盖旧备份失败: {e}")
-        })?;
-    }
-    std::fs::rename(&tmp, dest).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("写入备份失败: {e}")
-    })?;
-    Ok(())
+    tmp.persist(dest).map_err(|e| format!("写入备份失败: {e}"))
 }
 
 /// 校验备份文件：必须是可读的 SQLite、含 `usage_record` 表、且 schema 版本不高于当前程序。
@@ -468,7 +462,11 @@ pub fn backup_to(conn: &Connection, dest: &Path) -> Result<(), String> {
 pub fn validate_backup(path: &Path) -> Result<u32, String> {
     let probe = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| format!("备份文件无法打开: {e}"))?;
-    let has: i64 = probe
+    validate_backup_connection(&probe)
+}
+
+fn validate_backup_connection(conn: &Connection) -> Result<u32, String> {
+    let has: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='usage_record'",
             [],
@@ -478,13 +476,22 @@ pub fn validate_backup(path: &Path) -> Result<u32, String> {
     if has == 0 {
         return Err("备份文件中不存在 usage_record 表".to_string());
     }
-    let ver = version(&probe).map_err(|e| format!("读取备份 schema 版本失败: {e}"))?;
+    let ver = version(conn).map_err(|e| format!("读取备份 schema 版本失败: {e}"))?;
     if ver > SCHEMA_VERSION {
         return Err(format!(
             "备份来自更新的版本（schema v{ver}，当前程序支持到 v{SCHEMA_VERSION}），请先升级应用再恢复"
         ));
     }
     Ok(ver)
+}
+
+fn schema_columns(conn: &Connection) -> rusqlite::Result<BTreeSet<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT s.name, c.name FROM sqlite_schema s JOIN pragma_table_info(s.name) c
+         WHERE s.type = 'table' AND s.name NOT GLOB 'sqlite_*'",
+    )?;
+    let columns = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    columns.collect()
 }
 
 /// 从备份恢复：把备份文件的内容整体写回**活连接**。
@@ -495,22 +502,39 @@ pub fn validate_backup(path: &Path) -> Result<u32, String> {
 ///
 /// 调用方需持有应用库连接锁（恢复期间不得有其它写入）。
 pub fn restore_into(conn: &mut Connection, src: &Path) -> Result<u32, String> {
-    let ver = validate_backup(src)?;
-    // 备份是单文件库（backup_to 已切回 DELETE 日志模式），不会带 -wal。
     let from = Connection::open_with_flags(
         src,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|e| format!("备份文件无法打开: {e}"))?;
-    {
-        let backup = Backup::new(&from, conn).map_err(|e| format!("恢复失败: {e}"))?;
-        backup
-            .run_to_completion(200, Duration::from_millis(0), None)
-            .map_err(|e| format!("恢复失败: {e}"))?;
+    validate_backup_connection(&from)?;
+
+    // 空路径让 SQLite 创建自动清理的临时数据库，先在里面完成迁移和校验。
+    let mut staged = Connection::open("").map_err(|e| format!("创建临时数据库失败: {e}"))?;
+    Backup::new(&from, &mut staged)
+        .and_then(|backup| backup.run_to_completion(200, Duration::from_millis(0), None))
+        .map_err(|e| format!("读取备份失败: {e}"))?;
+    let ver = validate_backup_connection(&staged)?;
+    migrate(&staged).map_err(|e| format!("备份数据库迁移失败: {e}"))?;
+
+    let expected = Connection::open_in_memory().map_err(|e| format!("创建参考数据库失败: {e}"))?;
+    migrate(&expected).map_err(|e| format!("读取当前数据库结构失败: {e}"))?;
+    let expected_columns =
+        schema_columns(&expected).map_err(|e| format!("读取当前数据库结构失败: {e}"))?;
+    let staged_columns = schema_columns(&staged).map_err(|e| format!("读取备份结构失败: {e}"))?;
+    if let Some((table, column)) = expected_columns.difference(&staged_columns).next() {
+        return Err(format!("备份数据库缺少字段 {table}.{column}"));
     }
-    drop(from);
-    // 备份可能来自旧版本，补跑迁移。
-    migrate(conn).map_err(|e| format!("恢复后迁移失败: {e}"))?;
+    let check: String = staged
+        .query_row("PRAGMA quick_check", [], |row| row.get(0))
+        .map_err(|e| format!("备份完整性校验失败: {e}"))?;
+    if check != "ok" {
+        return Err(format!("备份完整性校验失败: {check}"));
+    }
+
+    Backup::new(&staged, conn)
+        .and_then(|backup| backup.run_to_completion(200, Duration::from_millis(0), None))
+        .map_err(|e| format!("恢复失败: {e}"))?;
     Ok(ver)
 }
 
@@ -616,12 +640,18 @@ mod tests {
         migrate(&conn).unwrap();
         insert_row(&conn, "r1", 100);
         backup_to(&conn, &dest).unwrap();
+        insert_row(&conn, "r2", 200);
+        backup_to(&conn, &dest).unwrap();
         drop(conn);
 
-        assert!(dest.is_file());
+        let backup = Connection::open_with_flags(&dest, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let count: i64 = backup
+            .query_row("SELECT COUNT(*) FROM usage_record", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
         assert!(!dir.path().join("backup.db-wal").exists(), "备份不应带 -wal");
         assert!(!dir.path().join("backup.db-shm").exists(), "备份不应带 -shm");
-        assert!(!dir.path().join(format!(".backup.db.tmp{}", std::process::id())).exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     /// 恢复必须整库替换，而不是与当前数据合并。
@@ -639,7 +669,13 @@ mod tests {
         // 备份之后又写入了新数据
         insert_row(&conn, "after-backup", 300);
 
-        restore_into(&mut conn, &dest).unwrap();
+        let old_backup = Connection::open(&dest).unwrap();
+        old_backup.execute("DROP TABLE proxy_affinity", []).unwrap();
+        old_backup.pragma_update(None, "user_version", 8).unwrap();
+        drop(old_backup);
+        assert_eq!(restore_into(&mut conn, &dest).unwrap(), 8);
+        assert_eq!(version(&conn).unwrap(), SCHEMA_VERSION);
+        assert_eq!(validate_backup(&dest).unwrap(), 8);
 
         let ids: Vec<String> = conn
             .prepare("SELECT request_id FROM usage_record ORDER BY request_id")
@@ -670,6 +706,29 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM usage_record", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn restore_keeps_live_data_when_backup_has_missing_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut live = open(&dir.path().join("tracker.db")).unwrap();
+        migrate(&live).unwrap();
+        insert_row(&live, "original", 100);
+
+        for table in ["provider", "budget"] {
+            let path = dir.path().join(format!("missing-{table}.db"));
+            let backup = Connection::open(&path).unwrap();
+            migrate(&backup).unwrap();
+            backup.pragma_update(None, "foreign_keys", "OFF").unwrap();
+            backup.execute(&format!("DROP TABLE {table}"), []).unwrap();
+            drop(backup);
+
+            assert!(restore_into(&mut live, &path).is_err());
+            let request_id: String = live
+                .query_row("SELECT request_id FROM usage_record", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(request_id, "original");
+        }
     }
 
     #[test]

@@ -730,13 +730,8 @@ async fn virtual_key_channel_whitelist_enforced() {
     assert_eq!(denied.status().as_u16(), 403, "白名单外渠道应被拒绝");
 }
 
-/// 已知缺陷（待修）：模型白名单校验的是**客户端请求的模型名**，而不是路由重写后
-/// 真正发往上游的模型。因此配置了 rewrite_model 的路由可以让白名单形同虚设。
-///
-/// 这个测试当前是 `#[ignore]` 的 —— 它描述的是修复后应有的行为。
-/// 修复方式见 gateway/server.rs：白名单应改用 `actual_model`（rewrite_model 优先）。
+/// 虚拟 Key 必须获准调用重写后的上游模型。
 #[tokio::test]
-#[ignore = "已知缺陷：白名单校验用的是 requested_model 而非 actual_model，修复后移除 ignore"]
 async fn model_whitelist_should_apply_to_rewritten_model() {
     let conn = setup_memory_db();
     let upstream = spawn_axum(echo_key_upstream()).await;

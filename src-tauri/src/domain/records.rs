@@ -379,22 +379,40 @@ pub fn insert(
     Ok(Some(conn.last_insert_rowid()))
 }
 
-/// 更新部分字段(编辑)。tags 为数组或 None(不修改)。
+/// 更新部分字段。可空字段省略时保留，显式 null 时清空。
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct RecordPatch {
     pub recorded_at: Option<String>,
-    pub provider_code: Option<String>,
-    pub model_name: Option<String>,
-    pub session_id: Option<String>,
-    pub project: Option<String>,
-    pub tags: Option<Vec<String>>,
-    pub note: Option<String>,
-    pub prompt_tokens: Option<i64>,
-    pub completion_tokens: Option<i64>,
-    pub cached_tokens: Option<i64>,
-    pub cost_usd: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    pub provider_code: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    pub model_name: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    pub session_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    pub project: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    pub tags: Option<Option<Vec<String>>>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    pub note: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    pub prompt_tokens: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    pub completion_tokens: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    pub cached_tokens: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    pub cost_usd: Option<Option<f64>>,
     /// 编辑后是否按最新 token 重算费用
     pub recompute_cost: bool,
+}
+
+fn deserialize_nullable<'de, D, T>(deserializer: D) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 pub fn update(conn: &Connection, id: i64, patch: &RecordPatch) -> Result<bool> {
@@ -403,40 +421,37 @@ pub fn update(conn: &Connection, id: i64, patch: &RecordPatch) -> Result<bool> {
         None => return Ok(false),
     };
     let recorded_at = normalize_recorded_at(&patch.recorded_at.clone().unwrap_or(existing.recorded_at));
-    let provider_code = patch
-        .provider_code
-        .clone()
-        .or(existing.provider_code.clone());
-    let model_name = patch.model_name.clone().or(existing.model_name.clone());
-    let session_id = patch.session_id.clone().or(existing.session_id.clone());
-    let project = patch.project.clone().or(existing.project.clone());
-    let note = patch.note.clone().or(existing.note.clone());
-    let prompt = patch.prompt_tokens.or(existing.prompt_tokens);
-    let completion = patch.completion_tokens.or(existing.completion_tokens);
-    let cached = patch.cached_tokens.or(existing.cached_tokens);
+    let provider_code = patch.provider_code.clone().unwrap_or(existing.provider_code);
+    let model_name = patch.model_name.clone().unwrap_or(existing.model_name);
+    let session_id = patch.session_id.clone().unwrap_or(existing.session_id);
+    let project = patch.project.clone().unwrap_or(existing.project);
+    let note = patch.note.clone().unwrap_or(existing.note);
+    let prompt = patch.prompt_tokens.unwrap_or(existing.prompt_tokens);
+    let completion = patch.completion_tokens.unwrap_or(existing.completion_tokens);
+    let cached = patch.cached_tokens.unwrap_or(existing.cached_tokens);
     let total = total_or(prompt, completion);
 
     let tags_json = match &patch.tags {
-        Some(t) => Some(serde_json::to_string(t).unwrap_or_else(|_| "[]".into())),
-        None => existing.tags.clone(),
+        Some(tags) => tags.as_ref().map(|t| serde_json::to_string(t).unwrap_or_else(|_| "[]".into())),
+        None => existing.tags,
     };
 
     // 费用决定: recompute → 按单价; 否则保留或使用显式 cost_usd
     let (cost_usd, cost_source) = if patch.recompute_cost {
-        match &model_name {
-            Some(m) => match price_for_model_any(conn, m)? {
-                Some(p) => match estimate_cost_usd(&p, prompt, completion, cached) {
-                    Some(v) => (Some(v), Some("computed".to_string())),
-                    None => (existing.cost_usd, existing.cost_source.clone()),
-                },
-                None => (existing.cost_usd, existing.cost_source.clone()),
-            },
-            None => (existing.cost_usd, existing.cost_source.clone()),
+        let estimate = match &model_name {
+            Some(model) => price_for_model_any(conn, model)?
+                .and_then(|price| estimate_cost_usd(&price, prompt, completion, cached)),
+            None => None,
+        };
+        match estimate {
+            Some(cost) => (Some(cost), Some("computed".to_string())),
+            None if existing.cost_source.as_deref() == Some("computed") => (None, None),
+            None => (existing.cost_usd, existing.cost_source),
         }
-    } else if patch.cost_usd.is_some() {
-        (patch.cost_usd, Some("manual".to_string()))
+    } else if let Some(cost) = patch.cost_usd {
+        (cost, cost.map(|_| "manual".to_string()))
     } else {
-        (existing.cost_usd, existing.cost_source.clone())
+        (existing.cost_usd, existing.cost_source)
     };
 
     conn.execute(
@@ -569,6 +584,41 @@ mod tests {
         let c = row.cost_usd.unwrap();
         assert!((c - 1.76).abs() < 1e-6, "got {c}");
         assert_eq!(row.cost_source.as_deref(), Some("computed"));
+    }
+
+    #[test]
+    fn update_distinguishes_omitted_fields_from_nulls() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::db::migrate(&conn).unwrap();
+        let record = NewRecord {
+            recorded_at: "2026-09-01T00:00:00Z".into(),
+            source: "manual".into(),
+            model_name: Some("deepseek-v4-flash".into()),
+            session_id: Some("session".into()),
+            prompt_tokens: Some(1000),
+            completion_tokens: Some(500),
+            cost_usd: Some(42.0),
+            ..Default::default()
+        };
+        let id = insert(&conn, &record, None).unwrap().unwrap();
+
+        let patch = serde_json::from_str(r#"{"tags":["work"],"recompute_cost":false}"#).unwrap();
+        assert!(update(&conn, id, &patch).unwrap());
+        let row = get(&conn, id).unwrap().unwrap();
+        assert_eq!(row.cost_usd, Some(42.0));
+        assert_eq!(row.cost_source.as_deref(), Some("official"));
+
+        let patch = serde_json::from_str(
+            r#"{"model_name":null,"prompt_tokens":null,"cost_usd":null,"recompute_cost":false}"#,
+        ).unwrap();
+        assert!(update(&conn, id, &patch).unwrap());
+        let row = get(&conn, id).unwrap().unwrap();
+        assert_eq!(row.model_name, None);
+        assert_eq!(row.prompt_tokens, None);
+        assert_eq!(row.total_tokens, Some(500));
+        assert_eq!(row.session_id.as_deref(), Some("session"));
+        assert_eq!(row.cost_usd, None);
+        assert_eq!(row.cost_source, None);
     }
 
     #[test]

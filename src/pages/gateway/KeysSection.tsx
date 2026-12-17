@@ -271,6 +271,7 @@ export default function KeysSection() {
                   value={vkAllowedModels}
                   onChange={(e) => setVkAllowedModels(e.target.value)}
                 />
+                <small className="muted">使用路由改写或路由组时，白名单需包含客户端模型名和允许调用的上游模型名。</small>
               </label>
             </div>
             {channels.length > 0 && (

@@ -25,26 +25,13 @@ import {
   writeTextFile,
   type CsvPreview,
   type RecordFilter,
+  type RecordPatch,
   type SettingsView,
   type UsageRecord,
 } from '../api/client'
 import { displayCost, fmtDate, fmtTokens, SOURCE_LABELS, sourceLabel } from '../utils/format'
 
 const PAGE_SIZE = 25
-
-interface EditDraft {
-  recorded_at?: string
-  provider_code?: string | null
-  model_name?: string | null
-  session_id?: string | null
-  prompt_tokens?: number | null
-  completion_tokens?: number | null
-  cached_tokens?: number | null
-  cost_usd?: number | null
-  project?: string | null
-  tags?: string[]
-  note?: string | null
-}
 
 const emptyFilter = (): RecordFilter => ({})
 
@@ -66,8 +53,7 @@ export default function Records() {
   const [loading, setLoading] = useState(true)
   const [editingId, setEditingId] = useState<number | null>(null)
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null)
-  const [draft, setDraft] = useState<EditDraft>({})
-  const [costEdited, setCostEdited] = useState(false)
+  const [draft, setDraft] = useState<Omit<RecordPatch, 'recompute_cost'>>({})
   const [okMsg, setOkMsg] = useState<string | null>(null)
 
   // CSV 导入弹窗状态
@@ -135,46 +121,27 @@ export default function Records() {
   function startEdit(r: UsageRecord) {
     setConfirmDeleteId(null)
     setEditingId(r.id)
-    setCostEdited(false)
-    setDraft({
-      recorded_at: r.recorded_at,
-      provider_code: r.provider_code,
-      model_name: r.model_name,
-      session_id: r.session_id,
-      prompt_tokens: r.prompt_tokens,
-      completion_tokens: r.completion_tokens,
-      cached_tokens: r.cached_tokens,
-      cost_usd: r.cost_usd,
-      project: r.project,
-      tags: tagsList(r.tags),
-      note: r.note,
-    })
+    setDraft({})
   }
 
   async function saveEdit() {
-    if (editingId === null) return
-    const manualCost =
-      costEdited &&
-      draft.cost_usd !== null &&
-      draft.cost_usd !== undefined &&
-      !Number.isNaN(draft.cost_usd)
+    const original = rows.find((row) => row.id === editingId)
+    if (!original) return
+    const pricingFields = ['model_name', 'prompt_tokens', 'completion_tokens', 'cached_tokens'] as const
+    const pricingChanged = pricingFields.some(
+      (field) => draft[field] !== undefined && draft[field] !== original[field],
+    )
+    const recomputeCost = draft.cost_usd === undefined &&
+      pricingChanged &&
+      (original.cost_usd === null || original.cost_source === 'computed')
     try {
-      await updateRecord(editingId, {
+      const updated = await updateRecord(original.id, {
+        ...draft,
         recorded_at: draft.recorded_at || undefined,
-        provider_code: draft.provider_code ?? null,
-        model_name: draft.model_name ?? null,
-        session_id: draft.session_id ?? null,
-        project: draft.project ?? null,
-        note: draft.note ?? null,
-        tags: draft.tags,
-        prompt_tokens: draft.prompt_tokens ?? null,
-        completion_tokens: draft.completion_tokens ?? null,
-        cached_tokens: draft.cached_tokens ?? null,
-        cost_usd: manualCost ? draft.cost_usd : null,
-        recompute_cost: !manualCost,
+        recompute_cost: recomputeCost,
       })
+      if (!updated) throw new Error('记录已不存在')
       setEditingId(null)
-      setCostEdited(false)
       load(filter, page)
     } catch (e) {
       setError(String(e))
@@ -228,12 +195,13 @@ export default function Records() {
     setCsvImporting(true)
     setError(null)
     try {
-      const cleanMap: Record<string, string> = {}
-      for (const [k, v] of Object.entries(csvMap)) {
-        if (v) cleanMap[k] = v
-      }
+      const columnMap = Object.fromEntries(
+        Object.entries(csvMap)
+          .filter(([, column]) => column)
+          .map(([field, column]) => [column, field]),
+      )
       const fileName = csvPath.split(/[\\/]/).pop() || 'import.csv'
-      const res = await importCsv(csvPath, { map: cleanMap, batch_source: 'csv_import' }, fileName)
+      const res = await importCsv(csvPath, { map: columnMap, batch_source: 'csv_import' }, fileName)
       setShowCsvModal(false)
       setOkMsg(`CSV 导入完成：新增 ${res.ok_rows} 条，跳过重复 ${res.skipped_rows} 条，错误 ${res.failed_rows} 条`)
       load(filter, 0)
@@ -406,7 +374,13 @@ export default function Records() {
                 >
                   <option value="">-- 不映射 --</option>
                   {csvPreview.headers.map((h) => (
-                    <option key={h} value={h}>
+                    <option
+                      key={h}
+                      value={h}
+                      disabled={Object.entries(csvMap).some(
+                        ([otherField, column]) => otherField !== field && column === h,
+                      )}
+                    >
                       {h}
                     </option>
                   ))}
@@ -589,7 +563,6 @@ export default function Records() {
                         step="0.0001"
                         defaultValue={r.cost_usd ?? ''}
                         onChange={(e) => {
-                          setCostEdited(true)
                           setDraft({
                             ...draft,
                             cost_usd: e.target.value ? Number(e.target.value) : null,
@@ -603,7 +576,7 @@ export default function Records() {
                     <td>
                       <input
                         placeholder="项目/标签,分隔"
-                        defaultValue={[r.project ?? '', tagsText(r.tags)].filter(Boolean).join(' / ')}
+                        defaultValue={projectTagsText(r.project, r.tags)}
                         onChange={(e) => {
                           const text = e.target.value
                           setDraft({
@@ -728,8 +701,9 @@ export default function Records() {
   )
 }
 
-function tagsText(tags: string | null): string {
-  return tagsList(tags).join(',')
+function projectTagsText(project: string | null, tags: string | null): string {
+  const labels = tagsList(tags).join(',')
+  return labels ? `${project ?? ''} / ${labels}` : project ?? ''
 }
 
 function tagsList(tags: string | null): string[] {
