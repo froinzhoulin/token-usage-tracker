@@ -65,6 +65,7 @@ import {
 import CalendarHeatmap from '../components/CalendarHeatmap'
 import Chart from '../components/Chart'
 import DrilldownDrawer, { type DrawerState } from '../components/DrilldownDrawer'
+import ModelUsage from '../components/ModelUsage'
 import ReportModal from '../components/ReportModal'
 import Sparkline from '../components/Sparkline'
 import WeekdayHourHeatmap from '../components/WeekdayHourHeatmap'
@@ -85,7 +86,7 @@ import {
 import { BENTO_PALETTE, glassTooltip, vLinear } from '../utils/chartTheme'
 import { useIsDark } from '../utils/theme'
 
-export type AnalyticsView = 'overview' | 'cost' | 'sessions' | 'patterns'
+export type AnalyticsView = 'overview' | 'models' | 'cost' | 'sessions' | 'patterns'
 
 const POLL_MS = 5000
 
@@ -103,6 +104,7 @@ const RANGES: { key: RangeKey; label: string }[] = [
 
 const VIEW_META: Record<AnalyticsView, { title: string; desc: string }> = {
   overview: { title: '总览仪表盘', desc: '核心指标、环比趋势与多维分布一屏掌握' },
+  models: { title: '模型用量', desc: '按模型查看 Token 构成、调用次数、缓存命中与费用明细' },
   cost: { title: '成本与效率', desc: '缓存省钱审计、Token 流向桑基图与模型性价比象限' },
   sessions: { title: '会话与项目', desc: '高耗会话上下文膨胀诊断与项目维度归因' },
   patterns: { title: '时间与习惯', desc: '年度活跃日历、7×24 时段热力与工作日/周末规律' },
@@ -236,6 +238,11 @@ export default function Dashboard({
       return f
     },
     [],
+  )
+
+  const currentFilter = useMemo(
+    () => buildFilter({ range, customFrom, customTo, source, modelFilter, projectFilter }),
+    [buildFilter, range, customFrom, customTo, source, modelFilter, projectFilter],
   )
 
   const refresh = useCallback(async () => {
@@ -1560,6 +1567,19 @@ export default function Dashboard({
             )}
           </div>
         </>
+      )}
+
+      {vd && view === 'models' && (
+        <ModelUsage
+          models={vd.dash.by_model}
+          overview={vd.dash.overview}
+          flowLinks={vd.insights.flow_links}
+          prices={prices}
+          cc={cc}
+          rangeLabel={rangeLabel}
+          isSingleDay={isSingleDay}
+          baseFilter={currentFilter}
+        />
       )}
 
       {vd && view === 'cost' && (

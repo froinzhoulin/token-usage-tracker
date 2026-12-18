@@ -1,6 +1,6 @@
 [package]
 name = "token-usage-tracker"
-version = "2.4.1"
+version = "2.5.1"
 description = "Token Usage Tracker desktop app (Tauri 2)"
 edition = "2021"
 

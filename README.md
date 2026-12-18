@@ -3,7 +3,7 @@
 > 本地运行的 LLM Token 用量统计与分析桌面工具。
 > 自动检测 DeepSeek Harness / Claude Code / Codex / WorkBuddy / Hermes Agent / MiMo Code / ZCode / 豆包（Agent 编程模式 & 火山方舟）/ Antigravity / Qoder / Cursor / Trae 用量 · 本地透明代理采集 · 数据 100% 存本机，不上传任何东西。
 
-![Version](https://img.shields.io/badge/Version-v2.4.1-6366f1)
+![Version](https://img.shields.io/badge/Version-v2.5.1-6366f1)
 ![Tauri 2](https://img.shields.io/badge/Tauri-2.x-24C8D8?logo=tauri&logoColor=white)
 ![React 18](https://img.shields.io/badge/React-18-61DAFB?logo=react&logoColor=black)
 ![Rust](https://img.shields.io/badge/Rust-stable-DEA584?logo=rust&logoColor=white)
@@ -38,6 +38,7 @@ LLM 用量分散在多次会话、多个客户端里，说不清**花了多少�
   - **多视角主趋势图**：支持在「Token + 费用双轴 / 未缓存输入·缓存·输出构成堆叠 / 调用次数」之间一键切换
   - **Token 结构与效率分析**：Token 构成环形图 + **缓存命中率 / 单次均耗 / 日均消耗 / 输入输出比**四大效率指标
   - **多维占比分布环形图**：支持 **模型 / 软件 / 厂商 / 项目** × **Token / 费用 / 次数** 自由组合切换，点击软件扇区可直接联动筛选
+  - **模型用量明细**：「模型用量」视角对比不同模型的 Token 构成（未缓存输入 / 缓存命中 / 输出）、调用次数、缓存率、单次均耗与费用，表头可排序；点击模型条形或表格行滑出详情抽屉，查看该模型的 Token 构成、每日趋势、单价、软件来源与厂商分布及最近调用
   - **使用日历点状图**：按月分块展示每天使用强度（5 档靛蓝/紫罗兰色阶，颜色越深用量越高），支持切换 **近 1 / 3 / 6 / 12 个月** 与具体年份，统计活跃天数、最长/当前连续天数与峰值日期
   - **按时段 7×24 热力图**：周一～周日 × 0～23 时热力矩阵，展示本地时区与最忙时段，支持切换 Token / 费用 / 次数
   - **多维用量排行** & **最近检测实时流**
@@ -230,7 +231,7 @@ curl -X POST http://127.0.0.1:8765/api/v1/usage \
 
 系统要求：Windows 10/11（含 WebView2 运行时）。
 
-1. 下载安装包 `Token Usage Tracker_2.4.1_x64-setup.exe`（或直接运行绿色版 `token-usage-tracker.exe`）
+1. 下载安装包 `Token Usage Tracker_2.5.1_x64-setup.exe`（或直接运行绿色版 `token-usage-tracker.exe`）
 2. 打开应用即可——本机存在 `~/.dsh`、`~/.claude/projects`、`~/.codex/sessions`、`~/.workbuddy/projects`、Hermes home、`mimocode.db` 或 ZCode `db.sqlite` 时自动检测即刻生效，到「看板」页等待数据点亮
 
 ### 从源码构建

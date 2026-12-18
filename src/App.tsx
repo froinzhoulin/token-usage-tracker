@@ -4,6 +4,7 @@ import {
   Bot,
   CalendarClock,
   CircleDollarSign,
+  Cpu,
   KeyRound,
   Layers,
   LayoutGrid,
@@ -51,6 +52,7 @@ type NavItem<T extends string> = { key: T; label: string; icon: ReactNode }
 /** 数据分析：四个分析视角 */
 const ANALYTICS_NAV: NavItem<AnalyticsView>[] = [
   { key: 'overview', label: '总览仪表盘', icon: <LayoutGrid size={16} strokeWidth={1.9} /> },
+  { key: 'models', label: '模型用量', icon: <Cpu size={16} strokeWidth={1.9} /> },
   { key: 'cost', label: '成本与效率', icon: <CircleDollarSign size={16} strokeWidth={1.9} /> },
   { key: 'sessions', label: '会话与项目', icon: <Layers size={16} strokeWidth={1.9} /> },
   { key: 'patterns', label: '时间与习惯', icon: <CalendarClock size={16} strokeWidth={1.9} /> },
