@@ -19,6 +19,7 @@ docs/
 
 # Tool-local state (WorkBuddy 工作区记忆等, 不入库)
 .workbuddy/
+.claude/
 
 # Logs
 *.log
